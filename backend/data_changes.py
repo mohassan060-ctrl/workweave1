@@ -37,7 +37,7 @@ def diff(before,after):
     for rid in sorted(b.keys()|a.keys()):
         if rid not in b or rid not in a:
             r=a.get(rid,b.get(rid));rows.append({'role_id':rid,'field':'Position added' if rid in a else 'Position removed by import','before':b.get(rid,{}).get('job_title','—'),'after':a.get(rid,{}).get('job_title','—')});continue
-        for k in (*FIELDS,'status','employee_id','employment_status'):
+        for k in (*FIELDS,'status','employee_id','employment_status',*sorted(k for k in b[rid].keys()|a[rid].keys() if k.startswith('custom__'))):
             if b[rid].get(k)!=a[rid].get(k):rows.append({'role_id':rid,'field':k,'before':b[rid].get(k),'after':a[rid].get(k)})
     return rows
 def retention_diff(before,after):

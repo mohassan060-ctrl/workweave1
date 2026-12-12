@@ -1,0 +1,5 @@
+WorkWeave 0.22.1 — reliability and agent routing
+Update existing GitHub repository with this package, preserving directory structure. Do not replace Render environment settings or credentials. Existing Render service auto-deploys on commit. Back up HR data using Excel export before deployment: free Render storage is ephemeral and cannot be guaranteed across deploys. Use fictional records for demos.
+Changes: full-width Ask workspace; reviewed replace/update imports with explicit removal and recovery snapshots; chart camera/render adjustments; local additive Sales command; current-structure health analysis and automatic specialist routing for explicit requests from People/general chat. Local diagnostics need no external AI. Existing cloud authentication remains enabled.
+Scope: deterministic local command coverage is limited; complex redesigns still depend on authorised external AI and existing validated proposal capabilities. The complete 166-prompt catalogue is not certified. Browser and live AI testing remain outstanding.
+Tests: 26 targeted Python tests; four JavaScript suites; syntax/compilation checks.

@@ -37,7 +37,7 @@ if CLOUD:
         raise RuntimeError('Cloud requires HTTPS frontend origin, 32+ character access key and persistent database path.')
     DB.parent.mkdir(parents=True,exist_ok=True)
 gov.DB_PATH=lambda:DB
-app=FastAPI(title='WorkWeave',version='0.22.0')
+app=FastAPI(title='WorkWeave',version='0.22.1')
 app.mount('/static',StaticFiles(directory=BASE/'static'),name='static')
 
 @contextmanager
@@ -49,6 +49,7 @@ def connect():
             c.execute('CREATE TABLE IF NOT EXISTS scenarios (id TEXT PRIMARY KEY, payload TEXT NOT NULL)')
             c.execute('CREATE TABLE IF NOT EXISTS agent_settings (id INTEGER PRIMARY KEY CHECK(id=1), payload TEXT NOT NULL)')
             c.execute('CREATE TABLE IF NOT EXISTS data_drafts (id TEXT PRIMARY KEY, payload TEXT NOT NULL)')
+            c.execute('CREATE TABLE IF NOT EXISTS dataset_backups (id TEXT PRIMARY KEY, payload TEXT NOT NULL)')
             c.execute('CREATE TABLE IF NOT EXISTS retention_history (id INTEGER PRIMARY KEY CHECK(id=1), payload TEXT NOT NULL)')
             c.execute('CREATE TABLE IF NOT EXISTS retention_reviews (id TEXT PRIMARY KEY, payload TEXT NOT NULL)')
             c.execute('CREATE TABLE IF NOT EXISTS od_pending (id TEXT PRIMARY KEY, payload TEXT NOT NULL)')
@@ -737,6 +738,7 @@ def wants_redesign(q):
     # Natural restructuring briefs: 'I want to break Marketing into ...'
     if re.search(r'\b(?:i|we)\s+(?:want|need|plan|would like)\s+to\s+(?:break|split|divide|separate|merge|combine|move|rename|reassign)\b',text):return True
     if re.match(r'^(?:(?:please|can you|could you|would you)\s+)*(?:break|divide)\b',text) and re.search(r'\b(?:into|under|reports? to)\b',text):return True
+    if re.search(r'\b(?:revamp|overhaul)\b.*\b(?:department|structure|team|division|business)\b',text):return True
     if agent.od_instruction(text):return True
     if re.search(r'\b(?:should|must|needs? to|will|would)\s+(?:now\s+)?(?:report to|sit under|be moved|be split|be merged|be renamed|be consolidated|be transferred)\b',text):return True
     # Explicit deliverable requests, even when embedded in a longer brief. Exploratory questions remain advisory.
@@ -753,13 +755,27 @@ def routed_ask(q:Advisory):
     if cv.SECRET.search(q.question) or any(cv.SECRET.search(x) for x in q.history):raise HTTPException(422,'Do not include API keys in agent messages. Use AI Connectors.')
     if (g:=agent.small_talk(q.question)) is not None:return g
     if q.low>q.high:raise HTTPException(422,'Invalid thresholds.')
+    from intent_routing import specialist, health_request, health
+    if q.context in ('general','workforce') and q.intent=='auto':
+        q=q.model_copy(update={'context':specialist(q.question,q.context),'preview_only':True})
     try: roles,ret,source=get_data()
     except HTTPException as e:
         if e.status_code!=404:raise
         roles=None;source=''
+    if roles is None and q.context in ('od','retention','workforce') and (health_request(q.question) or not q.consent):
+        return {'route':'local','api_used':False,'answer':'No HR dataset is loaded. Import your Excel dataset in HR Data first.','rows':[]}
+    if roles is not None and q.context=='od' and q.intent!='redesign' and health_request(q.question):
+        return health(structure(roles,q.low,q.high),q.low,q.high)
     if q.context=='od' and q.scenario_id:
         with connect() as c:active=editable_draft(c,q.scenario_id,q.scenario_revision)
         roles=active['proposed_roles']
+    if roles is not None and q.context=='od' and not q.scenario_id and q.intent!='advice':
+        from local_design import plan
+        try: proposal=plan(q.question,roles)
+        except ValueError as e:return {'route':'local','answer':str(e),'api_used':False,'rows':[]}
+        if proposal is not None:
+            result=new_scenario(ScenarioRequest(question=q.question,mode='manual',proposal=proposal,low=q.low,high=q.high,threshold=q.threshold,principles=q.principles,preview_only=True))
+            return {**result,'route':'scenario_preview','api_used':False}
     if roles is not None:
         if q.context=='retention':
             historical=retention_local(q)
@@ -776,7 +792,7 @@ def routed_ask(q:Advisory):
     if q.scenario_id and q.context=='od' and redesign:raise HTTPException(422,'Use the active draft revision endpoint to change an existing design.')
     if not q.consent:
         cfg=configuration(); allowed=(q.context=='general' and not redesign) or (roles is not None and cloud_allowed(source))
-        return {'route':'needs_ai','intent':'redesign' if redesign else 'advice','api_used':False,'available':bool(cfg['enabled'] and allowed and gov.policy().enabled and gov.status()['remaining']>0),'answer':('This request requires a validated redesign draft. No API has been called.' if redesign else 'This question requires interpretation or advisory analysis. No API has been called.'),'reason':(agent.NO_API if not cfg['enabled'] else 'Upload data or enable authorised anonymised-data sharing in Agent settings.' if not allowed else 'External AI is disabled or the daily allowance is exhausted.' if not gov.policy().enabled or not gov.status()['remaining'] else '')}
+        return {'route':'needs_ai','intent':'redesign' if redesign else 'advice','api_used':False,'available':bool(cfg['enabled'] and allowed and gov.policy().enabled and gov.status()['remaining']>0),'answer':('This request requires a validated redesign draft. No API has been called.' if redesign else 'This question requires interpretation or advisory analysis. No API has been called.'),'reason':(agent.NO_API if not cfg['enabled'] else ('No HR dataset is loaded.' if roles is None else 'External data sharing is disabled for this uploaded dataset. Local calculations remain available; enable authorised sharing only if you want AI interpretation.') if not allowed else 'External AI is disabled or the daily allowance is exhausted.' if not gov.policy().enabled or not gov.status()['remaining'] else '')}
     if redesign:
         if roles is None or not cloud_allowed(source):raise HTTPException(403,'Upload data or enable authorised anonymised-data sharing first.')
         if not configuration()['enabled']:raise HTTPException(422,agent.NO_API)
@@ -806,12 +822,20 @@ def draft_update(roles,ret,source,baseline,kind,rationale='',history=None):
     with connect() as c:c.execute('INSERT INTO data_drafts VALUES(?,?)',(sid,json.dumps(p)))
     return {'id':sid,'kind':kind,'changes':dc.diff(b,roles),'retention_changes':dc.retention_diff(br,ret),'retention_changed':br!=ret,'retention_before':len(br),'retention_after':len(ret),'before_count':len(b),'after_count':len(roles),'rationale':rationale,'source':source,'historical_preview':None if history is None else {'periods':len(history['periods']),'separations':len(history['exits']),'issues':history['issues']}}
 @app.post('/api/data/import-preview')
-async def import_preview(file:UploadFile=File(...)):
+async def import_preview(file:UploadFile=File(...),mode:Literal['replace','update']='replace'):
     if not (file.filename or '').lower().endswith('.xlsx'):raise HTTPException(422,'Use an .xlsx workbook.')
     raw=await file.read(5000001)
     if len(raw)>5000000:raise HTTPException(413,'Maximum 5 MB.')
-    roles,ret,_=parse_import(raw)
     with connect() as c:base=current_or_empty(c)
+    if mode=='update':
+        try:
+            with zipfile.ZipFile(io.BytesIO(raw)) as z:
+                if sum(f.file_size for f in z.infolist())>50_000_000:raise ValueError('Workbook is too large when expanded.')
+            from incremental_import import merge
+            roles,ret=merge(raw,base[0],base[1])
+        except Exception as e:raise HTTPException(422,'Invalid update: '+str(e)) from None
+        return draft_update(roles,ret,edited_source(base[2]),base,'Incremental workbook update','Only listed employees are changed. Missing employees and historical retention are preserved.')
+    roles,ret,_=parse_import(raw)
     return draft_update(roles,ret,'Imported: '+Path(file.filename).name,base,'Workbook replacement',history=parse_history_safe(raw))
 class ManualDraft(BaseModel):
     edits:list[dc.ManualEdit]=Field(min_length=1,max_length=100)
@@ -844,11 +868,39 @@ def apply_draft(sid:str,q:ConfirmUpdate):
         if dc.snapshot(*base)!=p['base']:raise HTTPException(409,'Workspace changed since preview. Create a fresh preview.')
         v=structure(p['roles'])
         if not v['valid']:raise HTTPException(422,'Draft is invalid.')
+        c.execute('CREATE TABLE IF NOT EXISTS dataset_backups (id TEXT PRIMARY KEY, payload TEXT NOT NULL)')
+        h=c.execute('SELECT payload FROM retention_history WHERE id=1').fetchone()
+        c.execute('INSERT INTO dataset_backups VALUES(?,?)',(uuid4().hex,json.dumps({'workspace':base,'history':h[0] if h else None,'created':datetime.now(timezone.utc).isoformat()})))
+        c.execute('DELETE FROM dataset_backups WHERE rowid NOT IN (SELECT rowid FROM dataset_backups ORDER BY rowid DESC LIMIT 5)')
         c.execute('INSERT OR REPLACE INTO workspace VALUES(1,?,?,?)',(json.dumps(p['roles']),json.dumps(p['retention']),p['source']))
         if 'history' in p:store_history(c,p['history'],p['source'],p['retention'])
         elif base[2]=='Fictional sample organisation' and not c.execute('SELECT 1 FROM retention_history WHERE id=1').fetchone():store_history(c,rc.sample_history(base[1]),base[2],base[1])
         c.execute('DELETE FROM data_drafts WHERE id=?',(sid,))
     return {'message':'Confirmed update applied.','metrics':v['metrics']}
+@app.get('/api/data/backups')
+def dataset_backups():
+    with connect() as c:
+        rows=c.execute('SELECT id,payload FROM dataset_backups ORDER BY rowid DESC').fetchall()
+    return [{'id':sid,'created':p['created'],'source':p['workspace'][2],'positions':len(p['workspace'][0])} for sid,raw in rows if (p:=json.loads(raw))['workspace'][0]]
+
+@app.post('/api/data/backups/{sid}/preview')
+def restore_dataset_preview(sid:str):
+    with connect() as c:
+        row=c.execute('SELECT payload FROM dataset_backups WHERE id=?',(sid,)).fetchone();base=current_or_empty(c)
+    if not row:raise HTTPException(404,'Dataset backup not found.')
+    p=json.loads(row[0]);roles,ret,source=p['workspace']
+    if not roles:raise HTTPException(422,'Empty workspace backups cannot be restored.')
+    history=json.loads(p['history']) if p['history'] else (rc.sample_history(ret) if source=='Fictional sample organisation' else {'periods':[],'exits':[],'issues':[],'supplied':False})
+    return draft_update(roles,ret,source,base,'Restore previous dataset','Restore this saved version and its historical evidence. A backup of the current version will be retained.',history=history)
+
+@app.get('/api/data/update-template.xlsx')
+def update_template():
+    from openpyxl import Workbook
+    from hris import FIELDS
+    wb=Workbook();ws=wb.active;ws.title='Employees';ws.append(['Action',*FIELDS]);ws.freeze_panes='A2'
+    out=io.BytesIO();wb.save(out)
+    return Response(out.getvalue(),media_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',headers={'Content-Disposition':'attachment; filename=WorkWeave_Update_Template.xlsx','Cache-Control':'no-store'})
+
 @app.delete('/api/data/drafts/{sid}')
 def discard_draft(sid:str):
     with connect() as c:c.execute('DELETE FROM data_drafts WHERE id=?',(sid,))
