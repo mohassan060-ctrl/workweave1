@@ -6,7 +6,7 @@ from typing import Literal
 from pydantic import BaseModel,Field
 from fastapi import HTTPException
 
-Module=Literal['od','retention','ask','unified']
+Module=Literal['od','retention','ask','unified','data']
 SECRET=re.compile(r'(?:sk-ant-[A-Za-z0-9_\-]{12,}|AIza[A-Za-z0-9_\-]{25,}|sk-[A-Za-z0-9_\-]{20,})')
 def clean(value):
     return SECRET.sub('[credential redacted]',value)
@@ -70,19 +70,19 @@ def append(c,cid,q,key):
     p=read(c,cid);check(p,key,q.revision)
     if len(p['turns'])>=200:raise HTTPException(422,'Conversation has 200 turns. Start a new chat; this history remains available.')
     t=q.turn.model_dump();t['question']=clean(t['question']);t['answer']=clean(t['answer']);t['focus_key']=clean(t['focus_key'])
-    if t['pending_id'] and (p['module'] not in ('od','unified') or t['scope']!='od' or not c.execute('SELECT 1 FROM od_pending WHERE id=?',(t['pending_id'],)).fetchone()):raise HTTPException(422,'Invalid pending proposal link.')
+    if t['pending_id'] and (p['module'] not in ('od','unified','data') or t['scope']!='od' or not c.execute('SELECT 1 FROM od_pending WHERE id=?',(t['pending_id'],)).fetchone()):raise HTTPException(422,'Invalid pending proposal link.')
     if t['scenario_id']:
-        if p['module'] not in ('od','unified') or t['scope']!='od' or not c.execute('SELECT 1 FROM scenarios WHERE id=?',(t['scenario_id'],)).fetchone():raise HTTPException(422,'Invalid scenario link.')
+        if p['module'] not in ('od','unified','data') or t['scope']!='od' or not c.execute('SELECT 1 FROM scenarios WHERE id=?',(t['scenario_id'],)).fetchone():raise HTTPException(422,'Invalid scenario link.')
     if t.get('retention_context'):
         from agent import Advice
-        if p['module'] not in ('retention','unified') or t['scope']!='retention' or t['retention_context']['workspace_revision']!=key:raise HTTPException(409,'Retention analysis data changed.')
+        if p['module'] not in ('retention','unified','data') or t['scope']!='retention' or t['retention_context']['workspace_revision']!=key:raise HTTPException(409,'Retention analysis data changed.')
         try:t['retention_context']['analysis']=Advice.model_validate(t['retention_context']['analysis']).model_dump()
         except ValueError:raise HTTPException(422,'Invalid retention analysis.') from None
         t['retention_context']=json.loads(clean(json.dumps(t['retention_context'],ensure_ascii=False)))
-    allowed={'od':('od',),'retention':('retention',),'ask':('general','workforce'),'unified':('od','retention','general','workforce')}
+    allowed={'od':('od',),'retention':('retention',),'ask':('general','workforce'),'unified':('od','retention','general','workforce'),'data':('od','retention','general','workforce')}
     if t['scope'] not in allowed[p['module']]:raise HTTPException(422,'Conversation context mismatch.')
     from agent import concrete_chart_change
-    change=concrete_chart_change(t.get('chart_change')) if p['module'] in ('od','unified') and t['scope']=='od' else None
+    change=concrete_chart_change(t.get('chart_change')) if p['module'] in ('od','unified','data') and t['scope']=='od' else None
     if change:change={k:clean(v) for k,v in change.items()}
     t['sources']=[clean(x)[:400] for x in t['sources'] if x.strip()];t['provider']=clean(t['provider'])
     t['chart_change']=change;t['offer_chart']=bool(t['offer_chart'] and change and not t['scenario_id'])

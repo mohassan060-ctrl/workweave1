@@ -1,0 +1,1 @@
+v0.25.2: Scenario-specific executive summary derived from verified structural differences; AI narrative follows the verified opening. Existing masking and deployment settings retained. Live provider not tested.

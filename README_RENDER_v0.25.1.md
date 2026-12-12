@@ -1,0 +1,7 @@
+# WorkWeave v0.25.1 — UI reliability and conversation management
+
+Use the existing Render service and repository. Export HR data before redeployment; free Render storage is ephemeral. Extract this ZIP into the existing repository, replace corresponding files, commit and push. Preserve environment secrets and existing access settings.
+
+Changes: pending and saved chart reopening, larger redesign canvas, response-start scroll anchoring, independently scrollable Retention Centre, separate workspace chat histories with authorised related-workspace context, and automatic AI-written executive report drafts. Report generation depends on a configured provider and permission for masked data sharing. Local metrics and chart graphics remain separate from narrative generation.
+
+Verification: 29 targeted Python regression tests previously passed. The final Chromium harness, using fictional sample data and simulated AI provider responses, passed Sales redesign preview, confirmation, saved chart reopening, report generation with six images, PDF and Word downloads, retention scrolling, separate histories, cross-workspace context, and response-start positioning. At 1440 x 900, current and proposed chart viewports measured 860 x 719 and 860 x 685 respectively. No page errors in this run. Live provider, Render deployment and full 166-scenario functional coverage remain unverified. Existing independent entity and employee redeployment model limitations remain.

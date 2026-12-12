@@ -119,13 +119,13 @@ def od_content(p):
     """Concise proposal for management review; charts and metrics use saved snapshots."""
     before,after=p['current'],p['proposed'];proposal=p['proposal'];impact=p['advanced_impact'];status=p['status']
     structural={'new vacant position','removed vacant position','job_title','department','sub_department','reports_to','secondary_reports_to'}
-    from focused_reports import differences
+    from focused_reports import differences,structural_summary
     changed=sorted(differences(before,after)[2])
     bi={r['role_id']:r for r in before['roles']};ai={r['role_id']:r for r in after['roles']}
     b,a=before['metrics'],after['metrics']
     decision=p.get('decision') or {}
     yield ('meta','',f"{status} | Scenario {p['id'][:8]} | Revision {p.get('revision',1)} | {p.get('created','')[:10]} | {p.get('source','Source not recorded')}")
-    yield ('text','Executive summary',[f"The proposal directly affects {len(changed)} roles across {len(impact['affected_units'])} organisational units. Existing reporting lines changed: {impact['reporting_changes']}. Occupied headcount: {fmt(b['headcount'])} to {fmt(a['headcount'])}; span review flags: {fmt(b['span_flags'])} to {fmt(a['span_flags'])}.", 'Live HR records remain unchanged.'])
+    yield ('text','Executive summary',[structural_summary(before,after),f"The proposal directly affects {len(changed)} roles across {len(impact['affected_units'])} organisational units. Existing reporting lines changed: {impact['reporting_changes']}. Occupied headcount: {fmt(b['headcount'])} to {fmt(a['headcount'])}; span review flags: {fmt(b['span_flags'])} to {fmt(a['span_flags'])}.", 'Live HR records remain unchanged.'])
     yield ('text','Decision for management',[('Recorded decision: '+ '; '.join(f'{k.replace("_"," ").title()}: {fmt(v)}' for k,v in decision.items())) if decision else 'Review the proposed design, confirm the intended mandate and approve or request revisions before implementation.'])
     yield ('text','Purpose',[p['question']])
     yield ('text','Expected benefits and design rationale',[proposal.get('rationale') or 'No rationale recorded. Confirm the intended benefit with management.','Expected benefits are design objectives, not measured outcomes.'])

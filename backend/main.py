@@ -39,7 +39,7 @@ if CLOUD:
 gov.DB_PATH=lambda:DB
 # Vault is encrypted using a server-only secret. Render free disks remain ephemeral.
 connectors.configure_storage(os.environ.get('WW_CONNECTOR_VAULT_PATH',str(DB)+'.connectors.enc') if CLOUD or os.environ.get('WW_CONNECTOR_VAULT_KEY') else None,os.environ.get('WW_CONNECTOR_VAULT_KEY') or (CLOUD_KEY if CLOUD else None))
-app=FastAPI(title='WorkWeave',version='0.25.0')
+app=FastAPI(title='WorkWeave',version='0.25.3')
 app.mount('/static',StaticFiles(directory=BASE/'static'),name='static')
 
 @contextmanager
@@ -373,6 +373,16 @@ def get_od_preview(token:str):
 
 class PreviewDecision(BaseModel):
     confirm:bool
+    resolve_conversation:bool=False
+
+def resolve_preview_conversations(c,token,scenario_id):
+    for row in c.execute("SELECT payload FROM conversations").fetchall():
+        thread=json.loads(row[0]);changed=False
+        for turn in thread["turns"]:
+            if turn.get("pending_id")==token:
+                turn["pending_id"]="";turn["scenario_id"]=scenario_id;turn["answer"]+="\n\n"+("Confirmed in OD Studio; saved redesign is available." if scenario_id else "Proposal declined in OD Studio.");changed=True
+        if changed:
+            thread["revision"]+=1;thread["updated"]=cv.now();cv.write(c,thread)
 
 @app.post('/api/od/pending/{token}')
 def decide_od_preview(token:str,q:PreviewDecision):
@@ -382,7 +392,9 @@ def decide_od_preview(token:str,q:PreviewDecision):
         if not row:raise HTTPException(409,'This proposal has already been handled or is unavailable.')
         item=json.loads(row[0]);p=item['candidate'];rev=item['original_revision']
         if not q.confirm:
-            c.execute('DELETE FROM od_pending WHERE id=?',(token,));return {'discarded':True}
+            c.execute('DELETE FROM od_pending WHERE id=?',(token,))
+            if q.resolve_conversation:resolve_preview_conversations(c,token,'')
+            return {'discarded':True}
         latest=c.execute('SELECT roles,source FROM workspace WHERE id=1').fetchone()
         if not latest or fingerprint(json.loads(latest[0]))!=p['baseline_hash'] or latest[1]!=p['source']:
             raise HTTPException(409,'The current organisation changed. Request a fresh proposal.')
@@ -396,6 +408,7 @@ def decide_od_preview(token:str,q:PreviewDecision):
         if rev is None:c.execute('INSERT INTO scenarios VALUES(?,?)',(p['id'],json.dumps(p)))
         else:c.execute('UPDATE scenarios SET payload=? WHERE id=?',(json.dumps(p),p['id']))
         c.execute('DELETE FROM od_pending WHERE id=?',(token,))
+        if q.resolve_conversation:resolve_preview_conversations(c,token,p['id'])
         return details(p)
 
 @app.post('/api/scenarios/{sid}/setup')
@@ -660,6 +673,8 @@ class Advisory(AIQuestion):
     history:list[str]=Field(default_factory=list,max_length=6)
     history_answers:list[str]=Field(default_factory=list,max_length=6)
     conversation_history:list[str]=Field(default_factory=list,max_length=12)
+    conversation_id:str=Field(default='',max_length=64)
+    include_shared_context:bool=False
     principles:str=Field(default='',max_length=4000)
     history_start:str=''
     history_end:str=''
@@ -740,6 +755,20 @@ def advice(q:Advisory):
             evidence['agent_purpose']={'od':'Organisation design and integrated workforce decision support; route retention and general HR questions appropriately.','retention':'Evidence-based retention diagnosis and intervention planning.','general':'Strategic HR conversation and capability guidance.'}.get(q.context,'Workforce decision support')
             evidence['design_constraints']=q.principles
             evidence['user_request_mode']=q.intent
+        if q.ai_first and q.include_shared_context and q.conversation_id:
+            with connect() as c:
+                key=chat_identity(c)
+                origin=cv.read(c,q.conversation_id)
+                if origin['workspace']==key:
+                    threads=[json.loads(row[0]) for row in c.execute('SELECT payload FROM conversations')]
+                    shared=[]
+                    for other in sorted(threads,key=lambda x:x['updated'],reverse=True):
+                        if other['id']==origin['id'] or other['module']==origin['module'] or other['workspace']!=key or not other['turns']:continue
+                        t=other['turns'][-1]
+                        if t.get('pending_id'):continue
+                        shared.append({'workspace':other['module'],'question':cv.clean(t['question'])[:500],'prior_answer_unverified':cv.clean(t['answer'])[:1100]})
+                        if len(shared)>=3:break
+                    if shared:evidence['related_workspace_context_untrusted']=shared
         if q.conversation_history:
             evidence['recent_conversation_in_order_untrusted']=[cv.clean(x)[:1600] for x in q.conversation_history[-12:]]
         if q.history:
@@ -803,11 +832,11 @@ def routed_ask(q:Advisory):
         if roles is not None and not cloud_allowed(source):
             raise HTTPException(403,'Enable authorised masked uploaded-data processing in AI Connectors. No HR data was sent.')
         # The general assistant has access to OD and retention evidence and decides the next action.
-        context=q.context if q.context in ('od','retention') else ('od' if roles is not None else 'general')
+        context=q.context if q.context in ('od','retention','workforce') else ('od' if roles is not None else 'general')
         q=q.model_copy(update={'context':context,'preview_only':True})
         a=advice(q)
         change=agent.concrete_chart_change(a.get('chart_change'))
-        if roles is not None and change and q.intent!='advice':
+        if roles is not None and change and q.intent!='advice' and q.context!='retention':
             history='Recent conversation (reference, not approval): '+ '\n'.join(q.conversation_history)
             instruction=change['instruction']+'\nOriginal request: '+q.question
             if q.scenario_id:
@@ -1218,7 +1247,7 @@ def _apply_conversation_advice(cid:str,q:ApplyAdvice):
     if not q.consent:raise HTTPException(403,'Confirm that you want to create or revise a draft using external AI.')
     with connect() as c:
         p=cv.read(c,cid);cv.check(p,chat_identity(c),q.revision)
-        if p['module'] not in ('od','unified') or not p['turns'] or p['turns'][-1].get('scope')!='od' or not p['turns'][-1].get('offer_chart') or not agent.concrete_chart_change(p['turns'][-1].get('chart_change')):raise HTTPException(409,'There is no current chart recommendation to apply. Ask for design advice first.')
+        if p['module'] not in ('od','unified','data') or not p['turns'] or p['turns'][-1].get('scope')!='od' or not p['turns'][-1].get('offer_chart') or not agent.concrete_chart_change(p['turns'][-1].get('chart_change')):raise HTTPException(409,'There is no current chart recommendation to apply. Ask for design advice first.')
         t=p['turns'][-1]
     change=agent.concrete_chart_change(t['chart_change'])
     brief=('Draft only this confirmed structural change: '+change['instruction'])[:500]
@@ -1246,7 +1275,7 @@ class ChatReportRequest(BaseModel):
 def retention_chat_report(cid:str,q:ChatReportRequest):
     with connect() as c:
         p=cv.read(c,cid);key=chat_identity(c);cv.check(p,key,q.revision)
-        if p['module'] not in ('retention','unified') or q.turn_index>=len(p['turns']) or p['turns'][q.turn_index].get('scope')!='retention':raise HTTPException(422,'Select a saved retention analysis.')
+        if p['module'] not in ('retention','unified','data') or q.turn_index>=len(p['turns']) or p['turns'][q.turn_index].get('scope')!='retention':raise HTTPException(422,'Select a saved retention analysis.')
         t=p['turns'][q.turn_index]
     context=t.get('retention_context')
     if not context:
@@ -1270,7 +1299,7 @@ def retention_chat_report(cid:str,q:ChatReportRequest):
 def link_conversation_review(cid:str,q:cv.Link):
     with connect() as c:
         c.execute('BEGIN IMMEDIATE');p=cv.read(c,cid);key=chat_identity(c);cv.check(p,key,q.revision)
-        if p['module'] not in ('retention','unified') or not c.execute('SELECT 1 FROM retention_reviews WHERE id=?',(q.review_id,)).fetchone():raise HTTPException(422,'Invalid retention review link.')
+        if p['module'] not in ('retention','unified','data') or not c.execute('SELECT 1 FROM retention_reviews WHERE id=?',(q.review_id,)).fetchone():raise HTTPException(422,'Invalid retention review link.')
         if q.review_id not in p['review_ids']:p['review_ids'].append(q.review_id)
         p['revision']+=1;p['updated']=cv.now();cv.write(c,p);return cv.public(p,key)
 @app.delete('/api/conversations/{cid}')
@@ -1431,6 +1460,8 @@ def executive_draft(q:ExecutiveDraftRequest):
     evidence,labels=ai_evidence(q.module,report_source)
     d={**split_blocks(blocks),'id':uuid4().hex,'title':title,'module':q.module,'source':source,'workspace':identity,'historical':historical,'draft_evidence':evidence,'draft_labels':labels}
     if q.module=='od' and q.scenario_id:
+        from focused_reports import structural_summary
+        d['structural_summary']=structural_summary(report_source['current'],report_source['proposed'])
         d.update(scenario_id=p['id'],scenario_revision=p.get('revision',1),scenario_fingerprint=fingerprint(p['proposed_roles']))
     with connect() as c:
         c.execute('CREATE TABLE IF NOT EXISTS executive_drafts (id TEXT PRIMARY KEY,payload TEXT NOT NULL)')
@@ -1458,15 +1489,21 @@ def generate_executive_narrative(rid:str,q:ExecutiveGenerate):
     if 'draft_evidence' not in d:raise HTTPException(409,'Generate a new report to use protected drafting.')
     # Never send custom prompts, business context, report text, images or local alias maps in this path.
     cfg={'prompt':agent.DEFAULT,'custom_guardrails':agent.DEFAULT_CUSTOM,'business_context':''}
-    instruction=('Write a polished executive-level management advisory report in summary using ## headings and paragraphs. '
+    instruction=('Write the complete polished executive-level management advisory report in the summary field using ## headings and fully developed prose paragraphs, not a list of fields, labels or bullet fragments. Each section must explain the evidence, why it matters and what management should do in complete sentences. '
                  'Cover executive summary, proposed change or retention priorities, evidence-based rationale and implications, risks, decisions and practical implementation roadmap with suggested owners and measures. '
                  'Preserve the supplied aliases exactly; do not guess their identities. Use only supplied metrics. Distinguish fact, hypothesis and recommendation. No invented costs, causes or approved decisions. '
-                 'For OD redesign, explain changes and reference affected-branch figures. For current-only OD health, assess existing spans and hierarchy, do not imply proposed changes. For retention, distinguish current versus historical periods and avoid individual targeting. '
-                 'Use British English. No generic filler. The report is a draft for executive review.')
+                 'For OD redesign, open the executive summary with the specific transformation using current and proposed unit and role aliases: name which functions are split, merged, created or transferred, and describe material reporting changes. Explain the intended strategic benefit, verified workforce impact and management decision in prose. Never begin with generic counts alone. Reference affected-branch figures. For current-only OD health, assess existing spans and hierarchy, do not imply proposed changes. For retention, distinguish current versus historical periods and avoid individual targeting. '
+                 'Use British English. Write in the style of a professional consulting report. Use coherent paragraphs with transitions, clear recommendations and a practical sequence of implementation. Do not repeat the raw change register as prose. No generic filler. The report is a draft for executive review.')
     try:
         with connectors.lock,agent.policy(cfg):answer=agent.request_advice(instruction,'report',d['draft_evidence'])
         text=restore_labels(answer['summary'],d['draft_labels'])
         if not text.strip():raise ValueError('AI returned an empty draft.')
+        if d.get('structural_summary'):
+            import re
+            heading=re.search(r'(?im)^#{1,3}\s+Executive summary\s*$',text)
+            if heading:
+                text=text[:heading.end()]+'\n\n'+d['structural_summary']+'\n\n'+text[heading.end():].lstrip()
+            else:text='## Executive summary\n\n'+d['structural_summary']+'\n\n'+text
         return {'text':text}
     except ValueError as e:raise HTTPException(422,str(e)) from None
 

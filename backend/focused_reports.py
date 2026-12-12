@@ -10,6 +10,47 @@ def differences(before,after):
     b={r['role_id']:r for r in before['roles']}; a={r['role_id']:r for r in after['roles']}
     return b,a,{k for k in b.keys()|a.keys() if k not in b or k not in a or any(b[k].get(f,'')!=a[k].get(f,'') for f in FIELDS)}
 
+def structural_summary(before, after):
+    """Describe verified changes, not the requested (possibly unfulfilled) intent."""
+    b,a,changed=differences(before,after)
+    def unit(r):return ' / '.join(dict.fromkeys(filter(None,(r.get('department'),r.get('sub_department'))))) or 'Unassigned'
+    def join(xs):
+        xs=sorted(xs);return ', '.join(xs[:-1])+' and '+xs[-1] if len(xs)>1 else (xs[0] if xs else '')
+    moves=defaultdict(set); sources=defaultdict(set)
+    for k in b.keys() & a.keys():
+        moves[unit(b[k])].add(unit(a[k]));sources[unit(a[k])].add(unit(b[k]))
+    lines=[]
+    department_moves=defaultdict(set);department_sources=defaultdict(set)
+    for k in b.keys() & a.keys():
+        old=b[k].get('department');new=a[k].get('department')
+        if old and new:department_moves[old].add(new);department_sources[new].add(old)
+    for old,targets in sorted(department_moves.items()):
+        if len(targets)>1:lines.append(f'The proposal would restructure {old} into {join(targets)}, with distinct departmental responsibilities to be confirmed.')
+    for new,origins in sorted(department_sources.items()):
+        if len(origins)>1:lines.append(f'The proposal would consolidate roles from {join(origins)} into {new}.')
+    for old,targets in sorted(moves.items()):
+        if len(targets)>1 and '/' in old:lines.append(f'The proposed design splits roles from {old} across {join(targets)}.')
+    for new,origins in sorted(sources.items()):
+        if len(origins)>1:lines.append(f'The proposed design consolidates roles from {join(origins)} within {new}.')
+    for old,targets in sorted(moves.items()):
+        if len(targets)==1 and old not in targets:
+            new=next(iter(targets))
+            if len(sources[new])==1:lines.append(f'Roles currently assigned to {old} are proposed to move to {new}.')
+    added=defaultdict(list);removed=defaultdict(list)
+    for k in a.keys()-b.keys():added[unit(a[k])].append(a[k]['job_title'])
+    for k in b.keys()-a.keys():removed[unit(b[k])].append(b[k]['job_title'])
+    for label,items,verb in [('addition',added,'introduces'),('removal',removed,'removes')]:
+        for u,titles in sorted(items.items()):
+            lines.append(f'The proposal {verb} {len(titles)} position'+('s' if len(titles)!=1 else '')+f' in {u}, covering {join(set(titles))}.')
+    def manager(index,k):return index.get(k,{}).get('job_title','no assigned manager')
+    for k in sorted(b.keys() & a.keys()):
+        old,new=b[k],a[k]
+        if old['job_title']!=new['job_title']:lines.append(f"The {old['job_title']} position in {unit(old)} is proposed to become {new['job_title']}.")
+        for field,label in [('reports_to','primary'),('secondary_reports_to','functional')]:
+            if (old.get(field) or '')!=(new.get(field) or ''):
+                lines.append(f"The {new['job_title']} position in {unit(new)} would change its {label} reporting from {manager(b,old.get(field))} to {manager(a,new.get(field))}.")
+    return ' '.join(lines) if lines else 'No structural changes are recorded in this scenario.'
+
 def groups(b,a,changed):
     # Group connected changed roles or roles sharing a changed reporting destination.
     remaining=set(changed)

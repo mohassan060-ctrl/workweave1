@@ -245,3 +245,49 @@ body.ww-full-ask #unifiedAsk{flex:1;min-height:0;display:flex;flex-direction:col
 body.ww-full-ask #unifiedAsk .chat-shell{flex:1;min-height:0;display:flex;flex-direction:column;overflow:hidden}
 body.ww-full-ask #unifiedAsk .chat-transcript{flex:1;min-height:0;max-height:none;overflow-y:auto}
 body.ww-full-ask #unifiedAsk .chat-composer{flex:none}
+
+/* v0.25.1: keep the visible scenario canvas measurable and anchor chat at the newest answer. */
+.chat-transcript{overflow-anchor:none;scroll-behavior:auto!important}.chat-scroll-tail{flex:none;pointer-events:none;width:1px}.scenario-charts>[hidden]{display:none!important}
+@media(min-width:851px){#content.ww-od #scenarioDetails{min-height:0;flex:1 1 0;overflow:hidden}#content.ww-od .focus-proposed-chart{min-height:0;flex:1 1 0;overflow:hidden}#content.ww-od .focus-proposed-chart .scenario-charts{flex:1 1 0;min-height:0;overflow:hidden}#content.ww-od .scenario-charts>div:not([hidden]){flex:1 1 0;min-height:0;overflow:hidden}#content.ww-od .focus-proposed-chart .od-chart-frame{flex:1 1 0;height:auto;min-height:180px;overflow:hidden}#content.ww-od .focus-proposed-chart .od-chart-viewport{height:auto;min-height:0}.focus-proposed-chart .scenario-context{flex:none;max-height:25vh;overflow:auto}}
+
+/* Retention: one scrolling workspace, not two clipped nested scroll regions. */
+#content:has(.ret-workspace){display:block!important;overflow-y:auto!important;overflow-x:hidden!important;min-height:0;flex:1 1 0}
+#content .ret-workspace,#content .ret-main{display:block;height:auto!important;max-height:none!important;overflow:visible!important;min-height:0}
+#content .ret-tabs{position:sticky;top:0;z-index:10;background:var(--panel)}
+#content.ww-od .scenario-context:not([open]){max-height:none;overflow:visible}
+#content.ww-od .focus-proposed-chart .od-chart-frame{min-height:300px}
+#content.ww-od .focus-proposed-chart .od-chart-viewport{min-height:260px}
+#content.ww-od .od-canvas:has(.focus-proposed-chart){overflow:auto}
+/* Give redesign the same usable canvas height as Current Structure. Supporting
+   disclosures remain below the chart rather than shrinking its viewport. */
+@media(min-width:851px){
+ #content.ww-od .od-canvas{container-type:size}
+ #content.ww-od .od-canvas:has(.focus-proposed-chart){overflow-y:auto;overflow-x:hidden}
+ #content.ww-od #scenarioDetails,#content.ww-od .focus-proposed-chart,#content.ww-od .focus-proposed-chart .scenario-charts,#content.ww-od .focus-proposed-chart .scenario-charts>div:not([hidden]){flex:0 0 auto;overflow:visible}
+ #content.ww-od .focus-proposed-chart .od-chart-frame{flex:0 0 auto;height:max(300px,calc(100cqh - 76px));min-height:300px;max-height:none}
+ #content.ww-od .focus-proposed-chart .od-chart-viewport{height:auto;min-height:0}
+}
+
+/* v0.25.3: one OD redesign scroll owner. Chart and disclosures have independent
+   intrinsic sizes; opening options cannot compress or hide the chart. */
+#content.ww-od .od-canvas:has(.focus-proposed-chart){display:block;overflow-y:auto!important;overflow-x:hidden!important;overscroll-behavior:contain;scrollbar-gutter:stable;overflow-anchor:none;min-height:0;padding-bottom:16px;box-sizing:border-box}
+#content.ww-od .od-canvas:has(.focus-proposed-chart) #scenarioDetails,#content.ww-od .focus-proposed-chart,#content.ww-od .focus-proposed-chart .scenario-charts,#content.ww-od .focus-proposed-chart .scenario-charts>div:not([hidden]){display:block;min-height:0;height:auto;max-height:none;overflow:visible;flex:none}
+#content.ww-od .focus-proposed-chart .scenario-charts>[hidden]{display:none!important}
+#content.ww-od .focus-proposed-chart .od-chart-frame{display:flex;height:max(300px,calc(100cqh - 64px));min-height:300px;max-height:none;flex:none;overflow:hidden}
+#content.ww-od .focus-proposed-chart .od-chart-viewport{height:100%;min-height:0;overflow:hidden}
+#content.ww-od .focus-proposed-chart .scenario-context,#content.ww-od #scenarioDetails>details,#content.ww-od .scenario-library{max-height:none!important;height:auto;overflow:visible!important;flex:none;min-width:0;margin:8px 0;overflow-wrap:anywhere}
+#content.ww-od .focus-proposed-chart .scenario-context[open]>summary,#content.ww-od #scenarioDetails>details[open]>summary,#content.ww-od .scenario-library[open]>summary{margin-bottom:12px}
+#content.ww-od .focus-proposed-chart .od-canvas-heading{position:relative;flex:none}
+#content.ww-od .focus-proposed-chart .od-chart-frame .ww-quick{max-width:calc(100% - 20px);flex-wrap:wrap;white-space:normal}
+@media(max-width:850px){#content.ww-od .focus-proposed-chart .od-chart-frame{height:clamp(300px,60dvh,720px)}}
+
+/* Home: compact, interactive dashboard with existing navigation. */
+.home-dashboard-heading{display:flex;align-items:baseline;justify-content:space-between;gap:10px;flex-wrap:wrap}.home-dashboard-heading h2{margin-bottom:12px}.home-metrics{grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}.home-metric{text-align:left;font:inherit;cursor:pointer;color:var(--ink);min-width:0}.home-metric>span{display:block;font-size:11px;color:var(--accent);margin-top:8px}.home-metric:hover,.home-dept-row:hover,.home-alert-row:hover{border-color:#93a9e8;background:#f4f7ff}.home-dashboard-grid{display:grid;grid-template-columns:minmax(0,1.15fr) minmax(0,1fr);gap:12px}.home-data-card{min-width:0;padding:16px}.home-data-card p{font-size:12px}.home-dept-row,.home-alert-row{width:100%;display:grid;grid-template-columns:minmax(0,1.15fr) minmax(30px,1fr) 30px;gap:8px;align-items:center;text-align:left;background:transparent;border:1px solid transparent;border-radius:6px;padding:7px 4px;font:inherit;font-size:12px;color:var(--ink);cursor:pointer}.home-dept-row .fill{display:block}.home-dept-row strong,.home-alert-row strong{text-align:right;font-variant-numeric:tabular-nums}.home-alert-row{grid-template-columns:minmax(0,1fr) auto 12px;border-bottom-color:var(--line)}.home-facts{margin:0 0 15px}.home-facts div{display:flex;justify-content:space-between;gap:10px;padding:7px 0;border-bottom:1px solid var(--line);font-size:12px}.home-facts dt{color:var(--muted)}.home-facts dd{margin:0;font-weight:650;font-variant-numeric:tabular-nums}@media(max-width:1050px){.home-dashboard-grid{grid-template-columns:1fr}}@media(max-width:600px){.home-metrics{grid-template-columns:1fr}}
+
+/* v0.25.6: reserve the same vertical scrollbar gutter in both desktop chart
+   views. The redesign viewport accounts for its separate 16px scroll padding
+   while matching Current Structure's usable chart height. */
+@media(min-width:851px){
+ #content.ww-od .od-canvas:has(.focus-current-chart){scrollbar-gutter:stable}
+ #content.ww-od .focus-proposed-chart .od-chart-frame{height:max(300px,calc(100cqh - 26px))}
+}
