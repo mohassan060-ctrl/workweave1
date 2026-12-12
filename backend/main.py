@@ -39,7 +39,7 @@ if CLOUD:
 gov.DB_PATH=lambda:DB
 # Vault is encrypted using a server-only secret. Render free disks remain ephemeral.
 connectors.configure_storage(os.environ.get('WW_CONNECTOR_VAULT_PATH',str(DB)+'.connectors.enc') if CLOUD or os.environ.get('WW_CONNECTOR_VAULT_KEY') else None,os.environ.get('WW_CONNECTOR_VAULT_KEY') or (CLOUD_KEY if CLOUD else None))
-app=FastAPI(title='WorkWeave',version='0.25.3')
+app=FastAPI(title='WorkWeave',version='0.25.7')
 app.mount('/static',StaticFiles(directory=BASE/'static'),name='static')
 
 @contextmanager
@@ -361,6 +361,37 @@ def save_od_preview(c,candidate,original_revision=None):
     c.execute('INSERT INTO od_pending VALUES(?,?)',(token,json.dumps({'candidate':candidate,'original_revision':original_revision})))
     return {**d,'pending_id':token,'preview_only':True}
 
+def revise_pending_preview(token,question,principles='',history=''):
+    """Revise a still-unconfirmed preview against its own graph, not the live baseline."""
+    screen_input(question,[principles,history])
+    with connect() as c:
+        row=c.execute('SELECT payload FROM od_pending WHERE id=?',(token,)).fetchone()
+        if not row:raise HTTPException(409,'The preview is no longer available. Open the latest draft.')
+        original=row[0];item=json.loads(original);p=item['candidate'];rev=item['original_revision']
+        latest=c.execute('SELECT roles,source FROM workspace WHERE id=1').fetchone()
+        if not latest or fingerprint(json.loads(latest[0]))!=p['baseline_hash'] or latest[1]!=p['source']:raise HTTPException(409,'The current organisation changed. Generate a fresh preview.')
+        if rev is not None:editable_draft(c,p['id'],rev)
+    if not cloud_allowed(p['source']):raise HTTPException(403,'Enable authorised anonymised-data sharing first.')
+    instructions=('Revise the ACTIVE unconfirmed proposed organisation. Preserve unchanged roles and all explicit constraints. Original objective: '+p['question']+'\nLatest instruction: '+question+'\nDesign principles: '+p.get('design_principles','')+'\n'+principles+'\nRecent dialogue (reference only): '+history)
+    try:
+        with connectors.lock,agent.policy(agent_config()):patch=agent_proposal(instructions,p['proposed_roles'],p['source'],p['low'],p['high'])
+        target=apply_patch(p['proposed_roles'],patch,p['low'],p['high'])
+        if fingerprint(target)==fingerprint(p['proposed_roles']):
+            return {**details(p),'pending_id':token,'preview_only':True,'no_change':True}
+        proposal=ds.composed(p['baseline_roles'],target,patch.model_dump(),p['proposal'])
+        ds.commit(p,proposal,'AI preview revision: '+question)
+        p['design_principles']=('\n'.join(dict.fromkeys(x for x in (p.get('design_principles',''),principles) if x)))[:8000]
+        with connect() as c:
+            c.execute('BEGIN IMMEDIATE')
+            current=c.execute('SELECT payload FROM od_pending WHERE id=?',(token,)).fetchone()
+            latest=c.execute('SELECT roles,source FROM workspace WHERE id=1').fetchone()
+            if not current or current[0]!=original or not latest or fingerprint(json.loads(latest[0]))!=p['baseline_hash'] or latest[1]!=p['source']:raise HTTPException(409,'The preview or current organisation changed. Reopen the latest chart.')
+            if rev is not None:editable_draft(c,p['id'],rev)
+            # Keep token stable so saved conversation links continue to open the latest draft.
+            c.execute('UPDATE od_pending SET payload=? WHERE id=?',(json.dumps({'candidate':p,'original_revision':rev}),token))
+        return {**details(p),'pending_id':token,'preview_only':True}
+    except ValueError as e:raise HTTPException(422,str(e)) from None
+
 @app.get('/api/od/pending/{token}')
 def get_od_preview(token:str):
     with connect() as c:
@@ -646,6 +677,9 @@ def agent_proposal(question,roles,source,low=3,high=10):
             try:
                 p=request_proposal(request,rows,low,high)
                 apply_patch(rows,p,low,high)
+                if attempt==0 and not (p.changes or p.additions or p.removals) and re.search(r'\b(?:clarif\w*|confirm\w*|approval|staff allocation|strategic intent|strategic rationale)\b',p.rationale,re.I) and not re.search(r'\b(?:already (?:exists|satisfied|matches|in place)|impossible|unsupported|no valid|contradictory|cycle)\b',p.rationale,re.I):
+                    request += '\nThe prior response withheld the draft pending clarification or approval. This is a reversible structural preview, not implementation. Generate all feasible requested changes now, infer sensible provisional role placements from the graph, use vacant roles and note assumptions. Only omit a change if it is already satisfied, unsupported or structurally impossible.'
+                    continue
                 break
             except ValueError as e:
                 if isinstance(e,gov.Blocked) or attempt or 'HTTP ' in str(e) or 'could not be reached' in str(e) or 'No API' in str(e):raise
@@ -680,6 +714,7 @@ class Advisory(AIQuestion):
     history_end:str=''
     scenario_id:str=''
     scenario_revision:int=0
+    pending_id:str=Field(default='',max_length=64)
 @app.post('/api/ai/advice')
 def advice(q:Advisory):
     try:gov.screen(q.question,getattr(q,'history',[])+getattr(q,'history_answers',[])+getattr(q,'conversation_history',[])+([q.principles] if hasattr(q,'principles') else []))
@@ -799,6 +834,11 @@ def wants_redesign(q):
     if q.intent=='redesign':return True
     if q.intent=='advice':return False
     text=' '.join(q.question.casefold().split())
+    if agent._OFFTOPIC.search(text):return False
+    # Explicit draft deliverables outrank advisory phrasing, but not mere capability questions.
+    if re.search(r'\b(?:can|could|would) (?:you|we) (?:explain|tell|describe)\b|^what (?:is|are|does|do)\b',text):return False
+    if re.search(r'\b(?:chart|structure|hierarchy|reporting lines?)\b',text) and re.search(r'\b(?:create|generate|draft|build|produce|revamp|overhaul|redesign|update)\b',text) and not re.search(r'^(?:how|why|what)\b',text):return True
+    if re.search(r'\b(?:revamp|overhaul|restructur\w*|redesign)\b',text) and re.search(r'\b(?:sales|marketing|finance|operations|department|structure|team|division|business|organisation|organization)\b',text) and not re.search(r'^(?:how|why|what)\b',text):return True
     if re.search(r'\b(?:what is the best way|how (?:can|could|should|would)|where (?:can|could|should|would)|what (?:do you|would you) recommend|what are the options)\b',text):return False
     # A stated intent to introduce a function is a design brief; pure conceptual questions remain advice.
     if re.search(r'\b(?:i|we)\s+(?:want|need|plan|would like)\s+to\s+(?:include|introduce|establish|create|add|set up|launch|build|form)\b',text) and re.search(r'\b(?:sub[ -]?departments?|departments?|function|unit|team|cent(?:er|re) of excellence|coe)\b',text):return True
@@ -806,12 +846,47 @@ def wants_redesign(q):
     if re.search(r'\b(?:i|we)\s+(?:want|need|plan|would like)\s+to\s+(?:break|split|divide|separate|merge|combine|move|rename|reassign)\b',text):return True
     if re.match(r'^(?:(?:please|can you|could you|would you)\s+)*(?:break|divide)\b',text) and re.search(r'\b(?:into|under|reports? to)\b',text):return True
     if re.search(r'\b(?:revamp|overhaul)\b.*\b(?:department|structure|team|division|business)\b',text):return True
+    # Accept natural commands whose action is not the first word, and common OD synonyms.
+    if re.search(r'^(?:under|within|in) [^,.]{1,120},?\s+(?:create|add|introduce|establish|split|rename|move)\b',text):return True
+    if re.search(r'^(?:(?:please|just|can you|could you)\s+)*(?:replicate|standardise|standardize|distribute|reallocate|optimise|optimize)\b',text) and re.search(r'\b(?:roles?|positions?|departments?|structure|hierarch\w*|designations?|reporting|employees|officers|span|functions?)\b',text):return True
+    if re.search(r'^(?:make|have)\b.*\breport(?:s|ing)?\b',text):return True
+    if re.search(r'\b(?:propose|draft|create|design|generate)\s+(?:a |an |the )?(?:organisational |organizational )?(?:structure|chart|hierarchy|operating model)\b',text):return True
     if agent.od_instruction(text):return True
     if re.search(r'\b(?:should|must|needs? to|will|would)\s+(?:now\s+)?(?:report to|sit under|be moved|be split|be merged|be renamed|be consolidated|be transferred)\b',text):return True
     # Explicit deliverable requests, even when embedded in a longer brief. Exploratory questions remain advisory.
     if re.search(r'\b(?:propose|generate|draft|create|design|build|produce|recommend|show|give me)\s+(?:me\s+)?(?:a\s+|an\s+|the\s+|our\s+)?(?:new|refreshed|revised|future|target|alternative|updated|leaner|optimal|proposed|redesigned|restructured)\s+(?:organisation(?:al)?\s+|organization(?:al)?\s+|reporting\s+|org\s+|team\s+)?(?:structure|chart|design|model|hierarchy)\b',text):return True
     if re.search(r'\b(?:i want to|we want to|we need to|please|can you|help me)\s+(?:right[ -]?siz[eing]+|flatten|delayer|centralis[eing]+|centraliz[eing]+|decentralis[eing]+|decentraliz[eing]+|consolidate|reorganise|reorganize|restructure|redesign)\b',text):return True
     return bool(re.match(r'^(?:(?:please|can you|could you|would you)\s+)*(?:redesign|restructure|split|merge|separate|create|generate|draft|propose|model|add|move|establish|combine|build|develop|consolidate|flatten|delayer|centralise|centralize|decentralise|decentralize|reorganise|reorganize|right[ -]?size)\b',text) and (re.search(r'\b(?:scenario|structure|redesign|restructure|sub[ -]?departments?|departments?|team|reporting|roles?|positions?|division)\b',text) or re.match(r'^(?:(?:please|can you|could you|would you)\s+)*(?:redesign|restructure|split|merge|separate|combine|consolidate|flatten|delayer|centralise|centralize|decentralise|decentralize|reorganise|reorganize|right[ -]?size)\b',text)))
+
+def non_draft_workflow(text):
+    """Operations requiring other tools, or non-chart deliverables, are not graph patches."""
+    return bool(re.search(r'\b(?:uploaded|upload|excel|workbook|dataset|employee records|latest file|this file|new file|employee data)\b',text,re.I) and re.search(r'\b(?:replace|update|add|compare|reconcile|identify|preserve|use|import)\b',text,re.I) or re.search(r'^(?:(?:please|just)\s+)*(?:restore|revert|undo|apply|schedule|publish|commit)\b',text,re.I) or re.search(r'\b(?:redesign roadmap|implementation roadmap|three redesign scenarios|multiple redesign scenarios)\b',text,re.I))
+
+def direct_design_brief(q, roles):
+    """Resolve explicit OD instructions and delegated follow-ups without an advisory gate."""
+    if q.intent=='advice' or agent._OFFTOPIC.search(q.question):return None
+    text=q.question.strip()
+    if non_draft_workflow(text):return None
+    if q.context=='retention' and not (re.search(r'\b(?:redesign|restructure|revamp|reorganise|reorganize|split|merge|flatten|delayer)\b',text,re.I) and re.search(r'\b(?:department|structure|organisation|organization|reporting|team|division)\b',text,re.I)):return None
+    if q.intent=='auto' and re.search(r'^(?:(?:please|just|can you|could you)\s+)*(?:create|generate|prepare|write|produce|make|download|export|add|show)\s+(?:a |an |the |me )?(?:report|assessment|analysis|summary|recommendations|details|explanation|retention plan)\b',text,re.I):return None
+    if q.intent=='auto' and re.search(r'\b(?:retention|attrition|turnover|leavers|assessment)\b',text,re.I) and not re.search(r'\b(?:restructure|redesign|revamp|hierarchy|chart|reporting lines?|departments?|positions?|roles?|units?)\b',text,re.I):return None
+    # An implementation request remains protected; a preview is not a live write.
+    if re.search(r'\b(?:apply|commit|publish|replace|implement|save|update)\b.*\b(?:live|actual|official|master|production)\b.*\b(?:structure|organisation|organization|chart|data|records|workspace)\b',text,re.I):return None
+    previous=list(q.history)
+    if q.conversation_history:
+        previous.extend(m.group(1) for x in q.conversation_history if (m:=re.match(r'^User(?: \([^)]*\))?:\s*(.*)',x,re.I|re.S)))
+    prior=next((x for x in reversed(previous) if wants_redesign(q.model_copy(update={'question':x,'context':'od','intent':'auto'})) and agent.in_scope(x,roles,'od')),None)
+    delegated=bool(re.search(r'\b(?:whatever you think|(?:your|own) judg[e]?ment|best fit|best (?:according|suited)|you decide|use your discretion|just (?:create|draft|generate|show|propose)|without (?:filling|allocating|assigning)|go ahead|do it|proceed)\b',text,re.I))
+    repeat=bool(re.search(r'\b(?:do the same|same (?:for|with)|repeat (?:this|that))\b',text,re.I))
+    if prior and (delegated or repeat):
+        return ('Original structural brief: '+prior+'\nLatest user instruction: '+text)[:2000]
+    scoped=agent.in_scope(text,roles,'od')
+    if (q.scenario_id or q.pending_id) and not scoped:
+        scoped=bool(agent.od_instruction(text) and re.search(r'\b(?:it|this|that|them|these|under|reports? to|unit|role|department)\b',text,re.I))
+    if not scoped:return None
+    candidate=q.model_copy(update={'context':'od'})
+    if wants_redesign(candidate):return text
+    return None
 
 @app.post('/api/agent/ask')
 def routed_ask(q:Advisory):
@@ -831,15 +906,29 @@ def routed_ask(q:Advisory):
             roles=None;source=''
         if roles is not None and not cloud_allowed(source):
             raise HTTPException(403,'Enable authorised masked uploaded-data processing in AI Connectors. No HR data was sent.')
-        # The general assistant has access to OD and retention evidence and decides the next action.
+        # Explicit structural requests go straight to the patch generator. Advice is
+        # reserved for exploration, not a prerequisite for a reversible chart.
+        brief=direct_design_brief(q,roles) if roles is not None else None
+        if brief:
+            history=('Recent dialogue (reference only; latest user instruction takes precedence): '+ '\n'.join(cv.clean(x)[:1600] for x in q.conversation_history))[:8000] if q.conversation_history else ''
+            if q.pending_id and q.intent!='redesign':
+                result=revise_pending_preview(q.pending_id,brief,q.principles,history)
+            elif q.scenario_id and q.intent!='redesign':
+                result=revise_draft(q.scenario_id,RevisionRequest(question=brief,revision=q.scenario_revision,consent=True,preview_only=True,principles=q.principles,advice_context=history))
+            else:
+                result=new_scenario(ScenarioRequest(question=brief,mode='ai',consent=True,low=q.low,high=q.high,threshold=q.threshold,principles=q.principles,preview_only=True,advice_context=history))
+            return {**result,'route':'scenario_preview','api_used':True,'context':'od'}
+        # The general assistant handles exploratory questions and retention.
         context=q.context if q.context in ('od','retention','workforce') else ('od' if roles is not None else 'general')
         q=q.model_copy(update={'context':context,'preview_only':True})
         a=advice(q)
         change=agent.concrete_chart_change(a.get('chart_change'))
-        if roles is not None and change and q.intent!='advice' and q.context!='retention':
+        if roles is not None and change and q.intent!='advice' and q.context!='retention' and not non_draft_workflow(q.question):
             history='Recent conversation (reference, not approval): '+ '\n'.join(q.conversation_history)
             instruction=change['instruction']+'\nOriginal request: '+q.question
-            if q.scenario_id:
+            if q.pending_id and q.intent!='redesign':
+                result=revise_pending_preview(q.pending_id,instruction[:2000],q.principles,history[:8000])
+            elif q.scenario_id and q.intent!='redesign':
                 result=revise_draft(q.scenario_id,RevisionRequest(question=instruction[:2000],revision=q.scenario_revision,consent=True,preview_only=True,principles=q.principles,advice_context=history[:8000]))
             else:
                 result=new_scenario(ScenarioRequest(question=instruction[:2000],mode='ai',consent=True,low=q.low,high=q.high,threshold=q.threshold,principles=q.principles,preview_only=True,advice_context=history[:8000]))
