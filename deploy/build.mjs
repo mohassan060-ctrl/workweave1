@@ -1,0 +1,7 @@
+import {cpSync,mkdirSync,readFileSync,writeFileSync,rmSync} from 'node:fs';
+const raw=process.env.WW_API_BASE||'';let api;try{api=new URL(raw)}catch{throw Error('Set WW_API_BASE to your HTTPS backend origin.')}
+if(api.protocol!=='https:'||api.pathname!=='/'||api.search||api.hash||api.username||api.password)throw Error('WW_API_BASE must be an HTTPS origin, with no path or credentials.');
+rmSync('public',{recursive:true,force:true});mkdirSync('public/static',{recursive:true});cpSync('backend/static','public/static',{recursive:true});
+const index=readFileSync('backend/static/index.html','utf8').replace(/<script src="\/static\/retention.js[^]*?<\/body>/,'<script src="/static/cloud-config.js"></script><script src="/static/cloud.js"></script></body>').replaceAll('0211','0220').replace('LOCAL WORKSPACE','PRIVATE WORKSPACE').replace('V0.22.0 · Local workspace','V0.22.0 · Cloud workspace');
+writeFileSync('public/index.html',index);writeFileSync('public/static/cloud-config.js','window.WW_API_BASE='+JSON.stringify(api.origin)+';');cpSync('deploy/cloud.js','public/static/cloud.js');
+writeFileSync('public/_headers','/*\n  X-Content-Type-Options: nosniff\n  X-Frame-Options: DENY\n  Referrer-Policy: no-referrer\n  Cache-Control: no-store\n  Content-Security-Policy: default-src \'self\'; script-src \'self\' \'unsafe-inline\'; style-src \'self\' \'unsafe-inline\'; img-src \'self\' data: blob:; connect-src \'self\' '+api.origin+'; frame-ancestors \'none\'; object-src \'none\'; base-uri \'self\'; form-action \'none\'\n');

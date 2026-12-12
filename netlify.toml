@@ -1,0 +1,5 @@
+[build]
+  command = "node deploy/build.mjs"
+  publish = "public"
+[build.environment]
+  NODE_VERSION = "22"

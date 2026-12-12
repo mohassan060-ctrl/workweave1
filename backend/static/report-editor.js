@@ -2,10 +2,11 @@
 function mountExecutiveReportButton(){
  const header=document.querySelector('main > header');if(!header)return;
  let b=document.getElementById('executiveReportButton');if(!b){b=document.createElement('button');b.id='executiveReportButton';b.type='button';b.className='secondary';b.textContent='Generate report';header.insertBefore(b,document.getElementById('globalAIToggle'));b.onclick=()=>openExecutiveReport(b)}
- b.hidden=!data||!['od','retention'].includes(page);
+ b.hidden=!data||!(page==='retention'||(page==='od'&&['current','redesign'].includes(odTab)));
 }
 async function openExecutiveReport(button){
  const module=page;let request={module,low,high};
+ if(module==='od'&&odTab==='redesign'&&!activeScenario){notify('Select or create a redesign scenario first.',true);return}
  if(module==='od'&&odTab==='redesign'&&activeScenario){request.scenario_id=activeScenario.id;request.scenario_revision=activeScenario.revision||1}
  if(module==='retention'){
   const evidence=retEvidence;
@@ -28,5 +29,5 @@ async function openExecutiveReport(button){
  q('[data-generate]').onclick=generate;
  q('[data-ai]').onsubmit=async e=>{e.preventDefault();if(busy)return;if(!confirm('Send the report narrative and editing instruction to your configured AI provider? Review the draft for confidential information first. Known identifiers are masked, but free text may contain sensitive information.'))return;lock(true);status.textContent='Revising draft…';try{const result=await jsonCall('/api/executive-drafts/'+original.id+'/revise',{...payload(),instruction:q('[data-instruction]').value,consent:true});previous=text.value;text.value=result.text;fitText();dirty=true;q('[data-undo]').hidden=false;status.textContent='Draft revised. Review the changes before downloading.'}catch(err){status.textContent=err.message}finally{lock(false)}};
  q('[data-undo]').onclick=()=>{if(previous!==null){text.value=previous;fitText();previous=null;q('[data-undo]').hidden=true;dirty=true;status.textContent='Previous draft restored.'}};
- d.querySelectorAll('[data-download]').forEach(b=>b.onclick=async()=>{if(busy)return;lock(true);status.textContent='Preparing download…';try{const format=b.dataset.download,r=await fetch('/api/executive-drafts/'+original.id+'/export/'+format,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload())});if(!r.ok){let j;try{j=await r.json()}catch{}throw Error(typeof j?.detail==='string'?j.detail:'Report export failed. Your draft is unchanged.')}const url=URL.createObjectURL(await r.blob());const a=document.createElement('a');a.href=url;a.download='WorkWeave_'+module.toUpperCase()+'_Executive_Report.'+format;document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),10000);status.textContent='Download prepared.';dirty=false}catch(err){status.textContent=err.message}finally{lock(false)}});
+ d.querySelectorAll('[data-download]').forEach(b=>b.onclick=async()=>{if(busy)return;lock(true);status.textContent='Preparing download…';try{const format=b.dataset.download,r=await fetch('/api/executive-drafts/'+original.id+'/export/'+format,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload())});if(!r.ok){let j;try{j=await r.json()}catch{}throw Error(typeof j?.detail==='string'?j.detail:'Report export failed. Your draft is unchanged.')}const url=URL.createObjectURL(await r.blob());const a=document.createElement('a');a.href=url;a.download=(module==='od'&&!request.scenario_id?'WorkWeave_Organisational_Health_Report':'WorkWeave_'+module.toUpperCase()+'_Executive_Report')+'.'+format;document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),10000);status.textContent='Download prepared.';dirty=false}catch(err){status.textContent=err.message}finally{lock(false)}});
 }

@@ -203,7 +203,7 @@ def pdf(title,blocks):
             im=Image.open(BytesIO(content));ratio=min(500/im.width,(430 if "reporting paths" in heading else 530)/im.height);img=PDFImage(BytesIO(content),width=im.width*ratio,height=im.height*ratio);story.append(KeepTogether([Paragraph(escape(clean(heading)),styles['WWHead']),img,Paragraph(escape(clean(rest[0])),styles['WWCaption'])]))
         elif kind=='table':
             story.append(Paragraph(escape(clean(heading)),styles['WWHead']))
-            rows=[['Indicator','Original','Proposed','Change']]+[list(r) for r in content];t=Table([[Paragraph(('<b>'+escape(clean(v))+'</b>') if i==0 else escape(clean(v)),styles['WWBody'] if i else ParagraphStyle('TableHead',parent=styles['WWBody'],textColor=colors.white)) for v in row] for i,row in enumerate(rows)],colWidths=[200,100,100,100],repeatRows=1);t.setStyle(TableStyle([('BACKGROUND',(0,0),(-1,0),colors.HexColor(NAVY)),('VALIGN',(0,0),(-1,-1),'TOP'),('LINEBELOW',(0,0),(-1,0),.7,colors.HexColor(TEAL)),('ROWBACKGROUNDS',(0,1),(-1,-1),[colors.white,colors.HexColor('#F5F8F9')])])) ;story.append(t)
+            rows=[rest[0] if rest else ['Indicator','Original','Proposed','Change']]+[list(r) for r in content];t=Table([[Paragraph(('<b>'+escape(clean(v))+'</b>') if i==0 else escape(clean(v)),styles['WWBody'] if i else ParagraphStyle('TableHead',parent=styles['WWBody'],textColor=colors.white)) for v in row] for i,row in enumerate(rows)],colWidths=[200,100,100,100],repeatRows=1);t.setStyle(TableStyle([('BACKGROUND',(0,0),(-1,0),colors.HexColor(NAVY)),('VALIGN',(0,0),(-1,-1),'TOP'),('LINEBELOW',(0,0),(-1,0),.7,colors.HexColor(TEAL)),('ROWBACKGROUNDS',(0,1),(-1,-1),[colors.white,colors.HexColor('#F5F8F9')])])) ;story.append(t)
         else:
             story.append(Paragraph(escape(clean(heading)),styles['WWHead']));story.extend(Paragraph(escape(clean(x)).replace('\n','<br/>'),styles['WWBody']) for x in content)
     def footer(c,d):
@@ -224,7 +224,7 @@ def word(title,blocks):
             im=Image.open(BytesIO(content));ratio=min(6.85/im.width,(5.9 if "reporting paths" in heading else 7.0)/im.height);doc.add_picture(BytesIO(content),width=Inches(im.width*ratio),height=Inches(im.height*ratio));doc.paragraphs[-1].paragraph_format.keep_with_next=True;doc.add_paragraph(clean(rest[0]),style='Caption')
         elif kind=='table':
             t=doc.add_table(rows=0,cols=4);t.style='Light Shading Accent 1'
-            for i,row in enumerate([['Indicator','Original','Proposed','Change']]+[list(r) for r in content]):
+            for i,row in enumerate([rest[0] if rest else ['Indicator','Original','Proposed','Change']]+[list(r) for r in content]):
                 rr=t.add_row()
                 if i==0:
                     repeat=OxmlElement('w:tblHeader');rr._tr.get_or_add_trPr().append(repeat)

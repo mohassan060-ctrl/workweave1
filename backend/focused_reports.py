@@ -92,7 +92,9 @@ def ai_evidence(module,p):
     def numbers(r,keys):return {k:r.get(k) for k in keys if type(r.get(k)) in (int,float,bool) or r.get(k) is None}
     metric_keys=('positions','headcount','departments','levels','average_span','span_flags')
     if module=='od':
-        if 'current' not in p:return {'module':'od','current':numbers(p['metrics'],metric_keys),'proposed':None},reverse
+        if 'current' not in p:
+            flags=[{'title':alias('Title',r.get('job_title')),'unit':alias('Unit',r.get('department')),'span':r.get('span'),'depth':r.get('depth'),'flag':r['span_flag']} for r in p['roles'] if r.get('span_flag') in ('High','Low')]
+            return {'module':'od','current':numbers(p['metrics'],metric_keys),'span_review':flags,'proposed':None,'limits':'Current health only; span flags are screening indicators, not evidence of inefficiency.'},reverse
         b,a,changed=differences(p['current'],p['proposed'])
         def role(k):
             r=a.get(k) or b.get(k) or {};return alias('Position',k) if k else None

@@ -1,0 +1,19 @@
+services:
+  - type: web
+    name: workweave-api
+    runtime: docker
+    plan: starter
+    healthCheckPath: /health
+    disk:
+      name: workweave-data
+      mountPath: /var/data
+      sizeGB: 1
+    envVars:
+      - key: WW_CLOUD
+        value: '1'
+      - key: WW_DB_PATH
+        value: /var/data/workweave.sqlite3
+      - key: WW_FRONTEND_ORIGIN
+        sync: false
+      - key: WW_ACCESS_KEY
+        generateValue: true

@@ -1,5 +1,5 @@
 from pathlib import Path
-import sqlite3, json, io, zipfile, re
+import sqlite3, json, io, zipfile, re, os, secrets
 from threading import RLock
 from contextlib import contextmanager
 from fastapi import FastAPI, UploadFile, File, HTTPException, Request
@@ -28,9 +28,16 @@ import conversations as cv
 from datetime import date, datetime, timezone
 from uuid import uuid4
 from typing import Literal
-BASE=Path(__file__).resolve().parent; ROOT=BASE.parent; DB=BASE/'workweave.sqlite3'
+BASE=Path(__file__).resolve().parent; ROOT=BASE.parent; DB=Path(os.environ.get('WW_DB_PATH', str(BASE/'workweave.sqlite3')))
+CLOUD=os.environ.get('WW_CLOUD')=='1'
+CLOUD_ORIGIN=os.environ.get('WW_FRONTEND_ORIGIN','').rstrip('/')
+CLOUD_KEY=os.environ.get('WW_ACCESS_KEY','')
+if CLOUD:
+    if not CLOUD_ORIGIN.startswith('https://') or len(CLOUD_KEY)<32 or not os.environ.get('WW_DB_PATH'):
+        raise RuntimeError('Cloud requires HTTPS frontend origin, 32+ character access key and persistent database path.')
+    DB.parent.mkdir(parents=True,exist_ok=True)
 gov.DB_PATH=lambda:DB
-app=FastAPI(title='WorkWeave',version='0.21.1')
+app=FastAPI(title='WorkWeave',version='0.22.0')
 app.mount('/static',StaticFiles(directory=BASE/'static'),name='static')
 
 @contextmanager
@@ -172,7 +179,14 @@ async def validation_error(request,exc):
 
 @app.middleware('http')
 async def local_guard(request:Request, call_next):
-    if request.url.path.startswith('/api/'):
+    if CLOUD and request.url.path.startswith('/api/'):
+        origin=request.headers.get('origin')
+        if origin and origin!=CLOUD_ORIGIN:
+            return JSONResponse({'detail':'Origin not allowed.'},status_code=403)
+        supplied=request.headers.get('authorization','')
+        if not secrets.compare_digest(supplied.encode(),('Bearer '+CLOUD_KEY).encode()):
+            return JSONResponse({'detail':'Authentication required.'},status_code=401,headers={'Cache-Control':'no-store'})
+    elif request.url.path.startswith('/api/'):
         host=request.headers.get('host','')
         if host.split(':')[0] not in ('127.0.0.1','localhost'):
             return JSONResponse({'detail':'Local access only.'},status_code=403)
@@ -189,6 +203,16 @@ async def local_guard(request:Request, call_next):
         if request.method in ('POST','PUT','DELETE'):
             gov.event('operation',request.method+' '+route,str(response.status_code))
     return response
+
+@app.get('/health')
+def cloud_health():return {'status':'ok'}
+
+@app.get('/api/auth/check')
+def cloud_auth_check():return {'authenticated':True}
+
+if CLOUD:
+    from fastapi.middleware.cors import CORSMiddleware
+    app.add_middleware(CORSMiddleware,allow_origins=[CLOUD_ORIGIN],allow_methods=['GET','POST','PUT','DELETE','OPTIONS'],allow_headers=['Authorization','Content-Type'],expose_headers=['Content-Disposition'])
 
 @app.post('/api/ai/connect')
 async def ai_connect(request:Request):
@@ -1265,7 +1289,7 @@ def executive_draft(q:ExecutiveDraftRequest):
     from report_editor import split_blocks,current_od_blocks
     roles,ret,source=get_data();identity=dc.snapshot(roles,ret,source);historical=False
     if q.module=='od':
-        title='Organisational Design Executive Report'
+        title='Organisational Redesign Executive Report' if q.scenario_id else 'Organisational Health Report'
         if q.scenario_id:
             with connect() as c:p=read_scenario(c,q.scenario_id)
             if p.get('revision',1)!=q.scenario_revision:raise HTTPException(409,'Scenario changed. Refresh before generating the report.')
@@ -1294,7 +1318,7 @@ def executive_draft(q:ExecutiveDraftRequest):
     with connect() as c:
         c.execute('CREATE TABLE IF NOT EXISTS executive_drafts (id TEXT PRIMARY KEY,payload TEXT NOT NULL)')
         c.execute('INSERT INTO executive_drafts VALUES(?,?)',(d['id'],json.dumps(d)))
-    return {**{k:d[k] for k in ('id','title','text','meta')},'figures':[{'title':x[1],'png':x[2],'caption':x[3]} for x in d['appendix'] if x[0]=='image' and x[1].startswith('Before and after')]}
+    return {**{k:d[k] for k in ('id','title','text','meta')},'figures':[{'title':x[1],'png':x[2],'caption':x[3]} for x in d['appendix'] if x[0]=='image']}
 
 class ExecutiveGenerate(BaseModel):
     consent:bool=False
@@ -1313,7 +1337,7 @@ def generate_executive_narrative(rid:str,q:ExecutiveGenerate):
     instruction=('Write a polished executive-level management advisory report in summary using ## headings and paragraphs. '
                  'Cover executive summary, proposed change or retention priorities, evidence-based rationale and implications, risks, decisions and practical implementation roadmap with suggested owners and measures. '
                  'Preserve the supplied aliases exactly; do not guess their identities. Use only supplied metrics. Distinguish fact, hypothesis and recommendation. No invented costs, causes or approved decisions. '
-                 'For OD, explain what changes between current and proposed, and reference the attached affected-branch figures. For retention, distinguish current versus historical periods and avoid individual targeting. '
+                 'For OD redesign, explain changes and reference affected-branch figures. For current-only OD health, assess existing spans and hierarchy, do not imply proposed changes. For retention, distinguish current versus historical periods and avoid individual targeting. '
                  'Use British English. No generic filler. The report is a draft for executive review.')
     try:
         with connectors.lock,agent.policy(cfg):answer=agent.request_advice(instruction,'report',d['draft_evidence'])

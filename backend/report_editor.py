@@ -7,8 +7,18 @@ def current_od_blocks(s,source):
     m=s['metrics']
     yield ('meta','',f'Current organisation | {source} | No proposed changes')
     yield ('text','Executive summary',[f"The current organisation has {m['positions']} positions, {m['headcount']} occupied positions and {m['levels']} hierarchy levels. Average management span is {fmt(m['average_span'])}; {m['span_flags']} managers are flagged for review."])
-    yield ('text','Management considerations',['Review reporting accountability, management capacity and functional mandates before proposing changes. Span flags are review indicators, not proof of inefficiency.'])
-    yield ('text','Decision and next steps',['Confirm design objectives and investigate flagged areas before creating a restructuring proposal. No organisational changes have been made.'])
+    from focused_reports import branch_image
+    roles=s['roles']; index={r['role_id']:r for r in roles}; flags=[r for r in roles if r['span_flag'] in ('High','Low')]
+    high=sum(r['span_flag']=='High' for r in flags); low=len(flags)-high
+    yield ('text','Structural health assessment',[f'{high} managers exceed the configured span range and {low} fall below it. There are {m["positions"]-m["headcount"]} vacant positions. These are screening indicators, not proof of excess staffing or poor performance. Review workload, decision rights and functional complexity before changing reporting lines.'])
+    yield ('text','Management decisions and next steps',['Ask department leads to validate flagged reporting relationships and functional mandates. HR should review workload and vacancies, then agree prioritised investigations with leadership. No redesign has been approved or implied.'])
+    if flags:
+        yield ('table','Span review priorities',[[r['job_title'],r['department'],r['span'],r['span_flag']] for r in flags],['Role','Department','Direct reports','Flag'])
+    for r in flags[:6]:
+        k=r['role_id']; reports=[x['role_id'] for x in roles if x.get('reports_to')==k]
+        focus={k,*reports[:4]}; parent=r.get('reports_to')
+        if parent:focus.add(parent)
+        yield ('image','Reporting context | '+r['job_title'],branch_image(index,focus,{k},index,'Current'),f'{r["span"]} direct reports; up to four shown for readability. Review indicator only.')
     yield ('image','Current structure indicators',chart('Positions and occupied headcount',[('Positions',m['positions'],None),('Occupied',m['headcount'],None)]),'Current organisation; not a forecast.')
 
 
