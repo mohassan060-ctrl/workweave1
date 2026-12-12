@@ -27,7 +27,7 @@ class RetentionContext(BaseModel):
     analysis:dict
 
 class Turn(BaseModel):
-    question:str=Field(min_length=1,max_length=500)
+    question:str=Field(min_length=1,max_length=2000)
     answer:str=Field(max_length=100000)
     focus_key:str=Field(default='',max_length=4000)
     retention_context:RetentionContext|None=None

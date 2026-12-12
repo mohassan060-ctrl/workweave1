@@ -4,11 +4,11 @@ import re
 from PIL import Image, ImageDraw
 from executive_reports import font, png, fit, NAVY, TEAL, GRAY, LIGHT
 
-FIELDS=('job_title','department','sub_department','reports_to')
+FIELDS=('job_title','department','sub_department','reports_to','secondary_reports_to')
 
 def differences(before,after):
     b={r['role_id']:r for r in before['roles']}; a={r['role_id']:r for r in after['roles']}
-    return b,a,{k for k in b.keys()|a.keys() if k not in b or k not in a or any(b[k].get(f)!=a[k].get(f) for f in FIELDS)}
+    return b,a,{k for k in b.keys()|a.keys() if k not in b or k not in a or any(b[k].get(f,'')!=a[k].get(f,'') for f in FIELDS)}
 
 def groups(b,a,changed):
     # Group connected changed roles or roles sharing a changed reporting destination.
@@ -30,7 +30,9 @@ def focus_ids(b,a,group):
     ids=set(group)
     for k in group:
         for index in (b,a):
-            if k in index and index[k].get('reports_to'):ids.add(index[k]['reports_to'])
+            if k in index:
+                for field in ('reports_to','secondary_reports_to'):
+                    if index[k].get(field):ids.add(index[k][field])
     return ids
 
 def branch_image(index,focus,changed,other,stage):
@@ -56,6 +58,17 @@ def branch_image(index,focus,changed,other,stage):
         for c in kids[k]:
             xx,yy=pos(c);d.line([(x,y+125),(x,(y+125+yy)/2),(xx,(y+125+yy)/2),(xx,yy)],fill='#A4B1C3',width=4)
     for k in nodes:
+        secondary=index[k].get('secondary_reports_to')
+        if secondary in nodes:
+            x,y=pos(k);xx,yy=pos(secondary)
+            # Dashed functional link; offset from primary centreline.
+            from math import hypot
+            x+=100;xx+=100;y+=60;yy+=60;distance=hypot(xx-x,yy-y)
+            if distance:
+                for t in range(0,int(distance),20):
+                    a=t/distance;b=min(t+10,distance)/distance
+                    d.line([(x+(xx-x)*a,y+(yy-y)*a),(x+(xx-x)*b,y+(yy-y)*b)],fill='#4263EB',width=4)
+    for k in nodes:
         x,y=pos(k);r=index[k];active=k in changed;new=k not in other
         stroke=('#B91C1C' if stage=='Current' and new else TEAL) if active else '#CBD5E1'
         bg=('#FDECEC' if stage=='Current' and new else '#E8EDFF') if active else '#F8FAFC'
@@ -78,7 +91,7 @@ def focused_blocks(before,after):
     for i,g in enumerate(groups(b,a,changed),1):
         focus=focus_ids(b,a,g)
         yield ('image',f'Change {i} | Current structure',branch_image(b,focus,g,a,'Current'),'Affected reporting branch only. Highlighted roles are directly changed or removed.')
-        yield ('image',f'Change {i} | Proposed structure',branch_image(a,focus,g,b,'Proposed'),'Affected reporting branch only. Blue identifies changed or added positions; grey is immediate reporting context.')
+        yield ('image',f'Change {i} | Proposed structure',branch_image(a,focus,g,b,'Proposed'),'Affected reporting branch only. Blue identifies changed or added positions; grey is immediate reporting context; dashed blue lines are functional reporting.')
 
 def ai_evidence(module,p):
     """No raw labels, free text, employee data, compensation or organisation name leaves here."""
@@ -100,13 +113,13 @@ def ai_evidence(module,p):
             r=a.get(k) or b.get(k) or {};return alias('Position',k) if k else None
         def state(r):
             if not r:return None
-            return {'unit':alias('Unit',r.get('department')),'subunit':alias('Unit',r.get('sub_department')),'manager':role(r.get('reports_to')),'title':alias('Title',r.get('job_title')),**numbers(r,('depth','span'))}
+            return {'unit':alias('Unit',r.get('department')),'subunit':alias('Unit',r.get('sub_department')),'manager':role(r.get('reports_to')),'secondary_manager':role(r.get('secondary_reports_to')),'title':alias('Title',r.get('job_title')),**numbers(r,('depth','span'))}
         changes=[{'position':role(k),'current':state(b.get(k)),'proposed':state(a.get(k))} for k in sorted(changed)]
-        managers={x[k].get('reports_to') for x in (b,a) for k in changed if k in x}-{None,''}
+        managers={x[k].get(field) for x in (b,a) for k in changed if k in x for field in ('reports_to','secondary_reports_to')}-{None,''}
         context=[{'position':role(k),'current':state(b.get(k)),'proposed':state(a.get(k))} for k in sorted(managers-changed)]
         # Role IDs are never reconstructed in generated narrative; locally restore job/unit titles only.
         reverse={k:v for k,v in reverse.items() if not k.startswith('Position_')}
-        return {'module':'od','current_metrics':numbers(p['current']['metrics'],metric_keys),'proposed_metrics':numbers(p['proposed']['metrics'],metric_keys),'changes':changes,'reporting_context':context,'reporting_changes':p['advanced_impact']['reporting_changes'],'limits':'No cost, workload, performance or causal evidence provided. Proposed design is not live.'},reverse
+        return {'module':'od','current_metrics':numbers(p['current']['metrics'],metric_keys),'proposed_metrics':numbers(p['proposed']['metrics'],metric_keys),'verified_impact':p.get('verified_impact',{}),'changes':changes,'reporting_context':context,'reporting_changes':p['advanced_impact']['reporting_changes'],'limits':'No cost, workload, performance or causal evidence provided. Proposed design is not live.'},reverse
     a=p['snapshot'];keys=('retention','leavers','average_headcount','gap_pp','turnover')
     rows=[]
     for r in a['current']:

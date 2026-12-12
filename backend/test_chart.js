@@ -45,3 +45,8 @@ vm.runInContext(`chartOverlays.chart='span';draw('chart',branched,branched.root,
 
 vm.runInContext(`chartOverlays.afterChart='default';const movedScenario={current:branched,proposed:{...branched,roles:branched.roles.map(r=>r.role_id==='A'?{...r,reports_to:'B',depth:3}:r)},changes:[{role_id:'A',field:'reports_to'}]};const movedChart=changeChart(movedScenario,true);draw('afterChart',movedChart,movedChart.root,Infinity,1,'selected',new Set());`,context);
 assert(box.innerHTML.includes('#fef0d6'));assert(box.innerHTML.includes('stroke="#b45309"'));assert(box.innerHTML.includes('stroke-dasharray="6 3"'));assert(box.innerHTML.includes('Moved'));console.log('Moved reporting-line highlighting passed.');
+vm.runInContext(`const matrix={...branched,roles:branched.roles.map(r=>r.role_id==='B'?{...r,secondary_reports_to:'A'}:r)};draw('afterChart',matrix,matrix.root,Infinity,1,'selected',new Set());`,context);
+assert(box.innerHTML.includes('Secondary functional reporting'));assert(box.innerHTML.includes('stroke-dasharray="7 4"'));
+vm.runInContext(`const removedScenario={current:branched,proposed:{...branched,roles:branched.roles.filter(r=>r.role_id!=='B')},changes:[{role_id:'B',field:'removed vacant position'}]};const removalPair=affectedChartPair(removedScenario);`,context);
+assert(vm.runInContext(`removalPair.before.roles.some(r=>r.role_id==='B') && !removalPair.after.roles.some(r=>r.role_id==='B') && hasStructuralChange(removedScenario)`,context));
+console.log('Functional-reporting SVG and removed-position comparison checks passed.');

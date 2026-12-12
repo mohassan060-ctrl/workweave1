@@ -57,6 +57,23 @@ def structure(roles, low=3, high=10):
             if cur in seen:
                 errors.append(f'Circular reporting chain detected at {cur}.'); break
             seen.add(cur); cur=index[cur]['reports_to']
+    # Optional functional reporting is validated separately; spans and depth remain primary-only.
+    dependencies={k:set() for k in index}; dependents=defaultdict(set)
+    for k,r in index.items():
+        p=r.get('reports_to'); secondary=r.get('secondary_reports_to','')
+        if p in index:dependencies[k].add(p)
+        if secondary:
+            if not p or secondary==p or secondary==k or secondary not in index:
+                errors.append(f'Invalid secondary reporting relationship for {k}.')
+            else:dependencies[k].add(secondary)
+        for parent in dependencies[k]:dependents[parent].add(k)
+    available=[k for k,v in dependencies.items() if not v]; visited=0
+    while available:
+        k=available.pop();visited+=1
+        for child in dependents[k]:
+            dependencies[child].discard(k)
+            if not dependencies[child]:available.append(child)
+    if visited!=len(index) and not any('Circular reporting chain' in e for e in errors):errors.append('Circular combined primary/secondary reporting relationships.')
     if errors: return {'valid':False,'errors':list(dict.fromkeys(errors))}
     depths={roots[0]:1}; stack=[roots[0]]
     while stack:

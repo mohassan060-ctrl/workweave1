@@ -6,3 +6,5 @@ python-multipart>=0.0.18,<1
 reportlab>=4.4,<5
 python-docx>=1.1,<2
 pillow>=10.4,<13
+
+cryptography>=44,<48

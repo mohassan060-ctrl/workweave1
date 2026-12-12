@@ -5,6 +5,7 @@ function mountExecutiveReportButton(){
  b.hidden=!data||!(page==='retention'||(page==='od'&&['current','redesign'].includes(odTab)));
 }
 async function openExecutiveReport(button){
+ if(typeof pendingChart!=='undefined'&&pendingChart&&page==='od'&&odTab==='redesign'){notify('Confirm the proposed chart before generating its report.',true);return;}
  const module=page;let request={module,low,high};
  if(module==='od'&&odTab==='redesign'&&!activeScenario){notify('Select or create a redesign scenario first.',true);return}
  if(module==='od'&&odTab==='redesign'&&activeScenario){request.scenario_id=activeScenario.id;request.scenario_revision=activeScenario.revision||1}

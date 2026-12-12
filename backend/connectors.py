@@ -1,5 +1,6 @@
-"""Local, process-memory connector configuration. No secrets persisted or returned."""
-import os, re, json
+"""Server-side connector registry with optional authenticated encrypted persistence. Keys never returned."""
+import os, re, json, base64, tempfile, hashlib
+from pathlib import Path
 from urllib.request import Request
 from governance import urlopen, Blocked
 from urllib.error import HTTPError, URLError
@@ -39,14 +40,20 @@ class Connector(BaseModel):
     def validate_key(cls,v):
         return SecretStr(clean_api_key(v.get_secret_value()))
 
+def storage_status():
+    return 'encrypted server vault (requires retained disk)' if _vault else 'process memory; environment-managed keys survive deployment' if _environment else 'process memory only'
+
 def status():
-    with lock: return {**configuration(),'verified':verified and configuration()['enabled'],'storage':'process memory only'}
+    with lock: return {**configuration(),'verified':verified and configuration()['enabled'],'storage':storage_status(),'storage_warning':_vault_warning}
+
 
 def connect(c):
     global verified,active_id
     with lock:
-        active_id=None
+        active_id=uuid4().hex
+        registry[active_id]={'label':c.provider.title(),'provider':c.provider,'model':c.model,'key':c.key.get_secret_value(),'verified':False,'error':None}
         os.environ.update(WW_AI_PROVIDER=c.provider,WW_AI_MODEL=c.model,WW_AI_KEY=c.key.get_secret_value()); verified=False
+        _persist()
     return status()
 
 def disconnect():
@@ -55,6 +62,7 @@ def disconnect():
         active_id=None
         for k in ('WW_AI_PROVIDER','WW_AI_MODEL','WW_AI_KEY'): os.environ.pop(k,None)
         verified=False
+        _persist()
     return status()
 
 def completion_test(p,m,key):
@@ -80,11 +88,74 @@ def test():
         if not cfg['enabled']: raise ValueError('Connect a provider first.')
         completion_test(cfg['provider'],cfg['model'],os.environ['WW_AI_KEY'])
         verified=True
+        if active_id in registry:registry[active_id].update(verified=True,error=None)
+        _persist()
         return status()
 
-# Multiple named connections, kept only in memory. Exactly one can be active.
+# Multiple named connections. Exactly one can be active.
 registry={}
 active_id=None
+_vault=None
+_cipher=None
+_vault_warning=''
+_environment=False
+
+def configure_storage(path=None,secret=None):
+    """Initialise once at application startup. Derive a separate encryption key from a strong server secret."""
+    global _vault,_cipher,_vault_warning,_environment,active_id,verified
+    with lock:
+        initial=configuration()
+        env_record={'label':'Render environment connector','provider':initial['provider'],'model':initial['model'],'key':os.environ.get('WW_AI_KEY',''),'verified':False,'error':None} if initial['enabled'] else None
+        _environment=bool(env_record)
+        if path and secret and len(secret)>=32:
+            from cryptography.fernet import Fernet
+            from cryptography.hazmat.primitives import hashes
+            from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+            _cipher=Fernet(base64.urlsafe_b64encode(HKDF(algorithm=hashes.SHA256(),length=32,salt=b'WorkWeave connector vault v1',info=b'connector encryption').derive(secret.encode())))
+            _vault=Path(path)
+            if _vault.exists():
+                try:
+                    saved=json.loads(_cipher.decrypt(_vault.read_bytes()))
+                    rows=saved['connections'];selected=saved.get('active_id')
+                    if not isinstance(rows,dict) or len(rows)>20:raise ValueError('Invalid vault')
+                    restored={}
+                    for i,r in rows.items():
+                        if i=='environment':continue
+                        v=SavedConnector.model_validate({k:r[k] for k in ('provider','model','key','label')})
+                        restored[i]={'label':v.label,'provider':v.provider,'model':v.model,'key':v.key.get_secret_value(),'verified':bool(r.get('verified')),'error':None}
+                    registry.clear();registry.update(restored)
+                    if env_record:registry['environment']=env_record
+                    active_id=selected if selected in registry else None
+                    for k in ('WW_AI_PROVIDER','WW_AI_MODEL','WW_AI_KEY'):os.environ.pop(k,None)
+                    if active_id:
+                        r=registry[active_id];os.environ.update(WW_AI_PROVIDER=r['provider'],WW_AI_MODEL=r['model'],WW_AI_KEY=r['key']);verified=r['verified']
+                    else:verified=False
+                    # Render environment credentials are authoritative if explicitly configured; an offline vault choice is respected while the vault remains.
+                    if env_record:registry['environment']=env_record
+                    if active_id=='environment' and env_record:
+                        os.environ.update(WW_AI_PROVIDER=env_record['provider'],WW_AI_MODEL=env_record['model'],WW_AI_KEY=env_record['key']);verified=False
+                    return
+                except Exception:
+                    _vault_warning='Encrypted connector vault could not be restored. Check the server secret and retained storage; the previous vault has not been overwritten.'
+                    _vault=None;_cipher=None
+        if env_record:
+            registry['environment']=env_record;active_id='environment';verified=False
+
+def _persist():
+    global _vault_warning
+    if not _vault or not _cipher:return
+    path=None
+    try:
+        _vault.parent.mkdir(parents=True,exist_ok=True)
+        fd,path=tempfile.mkstemp(prefix='.ww-connector-',dir=_vault.parent)
+        with os.fdopen(fd,'wb') as f:
+            f.write(_cipher.encrypt(json.dumps({'connections':{i:r for i,r in registry.items() if i!='environment'},'active_id':active_id},ensure_ascii=False).encode()));f.flush();os.fsync(f.fileno())
+        os.replace(path,_vault);_vault_warning=''
+    except OSError:
+        _vault_warning='Connector is available in this process, but encrypted storage could not be saved.'
+    finally:
+        if path and os.path.exists(path):os.unlink(path)
+
 class SavedConnector(Connector):
     model:str=Field(default='',max_length=100,pattern=r'^[A-Za-z0-9._-]*$')
     label:str=Field(default='',max_length=80)
@@ -98,12 +169,13 @@ class ModelSelection(BaseModel):
 
 def list_saved():
     with lock:
-        return {'active_id':active_id,'connections':[{'id':i,'label':r['label'],'provider':r['provider'],'model':r['model'],'verified':r['verified'],'active':i==active_id,'error':r['error']} for i,r in registry.items()]}
+        return {'active_id':active_id,'storage':storage_status(),'storage_warning':_vault_warning,'connections':[{'id':i,'label':r['label'],'provider':r['provider'],'model':r['model'],'verified':r['verified'],'active':i==active_id,'error':r['error']} for i,r in registry.items()]}
 
 def add_saved(c):
     with lock:
         if len(registry)>=20: raise ValueError('Maximum 20 connections per session.')
         i=uuid4().hex; registry[i]={'label':c.label or ('Claude' if c.provider=='claude' else 'Gemini'),'provider':c.provider,'model':c.model,'key':c.key.get_secret_value(),'verified':False,'error':None}
+        _persist()
         return list_saved()
 
 def get_saved(i):
@@ -111,15 +183,20 @@ def get_saved(i):
     return registry[i]
 
 def test_saved(i):
-    global active_id
+    global active_id,verified
     with lock:
         r=get_saved(i)
         if not r['model']: raise ValueError('Select a model before testing this connector.')
         r['verified']=False;r['error']=None
-        if active_id==i: deactivate()
         try: completion_test(r['provider'],r['model'],r['key'])
-        except ValueError as e: r['error']=str(e);raise
+        except ValueError as e:
+            r['error']=str(e)
+            if active_id==i:verified=False
+            _persist()
+            raise
         r['verified']=True
+        if active_id==i:verified=True
+        _persist()
         return list_saved()
 
 def activate(i):
@@ -128,6 +205,7 @@ def activate(i):
         r=get_saved(i)
         if not r['verified']: raise ValueError('Test this connection successfully before activating it.')
         os.environ.update(WW_AI_PROVIDER=r['provider'],WW_AI_MODEL=r['model'],WW_AI_KEY=r['key']); active_id=i;verified=True
+        _persist()
         return list_saved()
 
 def deactivate():
@@ -141,6 +219,7 @@ def remove_saved(i):
         get_saved(i)
         if active_id==i: deactivate()
         del registry[i]
+        _persist()
         return list_saved()
 
 def discover_models(provider,key):
@@ -167,4 +246,5 @@ def select_model(i,model):
         r=get_saved(i)
         if active_id==i: deactivate()
         r.update(model=model,verified=False,error=None)
+        _persist()
         return list_saved()

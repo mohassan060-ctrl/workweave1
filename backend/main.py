@@ -37,7 +37,9 @@ if CLOUD:
         raise RuntimeError('Cloud requires HTTPS frontend origin, 32+ character access key and persistent database path.')
     DB.parent.mkdir(parents=True,exist_ok=True)
 gov.DB_PATH=lambda:DB
-app=FastAPI(title='WorkWeave',version='0.22.1')
+# Vault is encrypted using a server-only secret. Render free disks remain ephemeral.
+connectors.configure_storage(os.environ.get('WW_CONNECTOR_VAULT_PATH',str(DB)+'.connectors.enc') if CLOUD or os.environ.get('WW_CONNECTOR_VAULT_KEY') else None,os.environ.get('WW_CONNECTOR_VAULT_KEY') or (CLOUD_KEY if CLOUD else None))
+app=FastAPI(title='WorkWeave',version='0.25.0')
 app.mount('/static',StaticFiles(directory=BASE/'static'),name='static')
 
 @contextmanager
@@ -127,14 +129,14 @@ def governance_status():return gov.status()
 def governance_policy(q:gov.Policy):return gov.set_policy(q)
 
 class Question(BaseModel):
-    question:str=Field(min_length=1,max_length=500); threshold:float=Field(85,ge=0,le=100); low:int=Field(3,ge=1,le=5000); high:int=Field(10,ge=1,le=5000)
+    question:str=Field(min_length=1,max_length=2000); threshold:float=Field(85,ge=0,le=100); low:int=Field(3,ge=1,le=5000); high:int=Field(10,ge=1,le=5000)
 @app.post('/api/ask')
 def ask(q:Question):
-    try:gov.screen(q.question,getattr(q,'history',[])+([q.principles] if hasattr(q,'principles') else []))
+    try:gov.screen(q.question,getattr(q,'history',[])+getattr(q,'history_answers',[])+getattr(q,'conversation_history',[])+([q.principles] if hasattr(q,'principles') else []))
     except gov.Blocked as e:
         if "API keys" in str(e):raise HTTPException(422,str(e)) from None
         return {**agent.scope_response(),"answer":str(e)}
-    if (g:=agent.small_talk(q.question)) is not None:return g
+    if not getattr(q,'ai_first',False) and (g:=agent.small_talk(q.question)) is not None:return g
     if q.low>q.high: raise HTTPException(422,'Invalid span thresholds.')
     roles,ret,_=get_data(); local=local_query(q.question,structure(roles,q.low,q.high),ret,q.threshold)
     if local is not None:return local
@@ -150,11 +152,11 @@ class AIQuestion(Question):
 
 @app.post('/api/ai/ask')
 def ai_ask(q:AIQuestion):
-    try:gov.screen(q.question,getattr(q,'history',[])+([q.principles] if hasattr(q,'principles') else []))
+    try:gov.screen(q.question,getattr(q,'history',[])+getattr(q,'history_answers',[])+getattr(q,'conversation_history',[])+([q.principles] if hasattr(q,'principles') else []))
     except gov.Blocked as e:
         if "API keys" in str(e):raise HTTPException(422,str(e)) from None
         return {**agent.scope_response(),"answer":str(e)}
-    if (g:=agent.small_talk(q.question)) is not None:return g
+    if not getattr(q,'ai_first',False) and (g:=agent.small_talk(q.question)) is not None:return g
     if q.low>q.high: raise HTTPException(422,'Invalid span thresholds.')
     roles,ret,source=get_data(); s=structure(roles,q.low,q.high); r=retention(ret,q.threshold)
     local=local_query(q.question,s,ret,q.threshold)
@@ -261,6 +263,9 @@ def read_scenario(c,sid):
 def details(p):
     d=compare(p['baseline_roles'],p['proposed_roles'],p['low'],p['high'])
     d['advanced_impact']=od_impact(d['current'],d['proposed'])
+    from scenario_evidence import verified_impact
+    d['verified_impact']=verified_impact(d)
+    d['scenario_fingerprint']=fingerprint(p['proposed_roles'])
     d['review_signals']=oo.review(d['proposed'])
     reasons={r['role_id']:r for r in p['proposal'].get('change_reasons',[])}
     d['implementation']=[{'role_id':r['role_id'],'change':r['field'],'required_action':implementation_action(r['field']),'from':r['before'],'to':r['after'],'reason':reasons.get(r['role_id'],{}).get('reason','Not documented; review with management.'),'agent_implementation':reasons.get(r['role_id'],{}).get('implementation','')} for r in d['changes']]
@@ -355,6 +360,16 @@ def save_od_preview(c,candidate,original_revision=None):
     candidate.pop('_preview_changed',None)
     c.execute('INSERT INTO od_pending VALUES(?,?)',(token,json.dumps({'candidate':candidate,'original_revision':original_revision})))
     return {**d,'pending_id':token,'preview_only':True}
+
+@app.get('/api/od/pending/{token}')
+def get_od_preview(token:str):
+    with connect() as c:
+        row=c.execute('SELECT payload FROM od_pending WHERE id=?',(token,)).fetchone()
+        if not row:raise HTTPException(404,'Proposal is no longer pending.')
+        p=json.loads(row[0])['candidate']
+        latest=c.execute('SELECT roles,source FROM workspace WHERE id=1').fetchone()
+        if not latest or fingerprint(json.loads(latest[0]))!=p['baseline_hash'] or latest[1]!=p['source']:raise HTTPException(409,'Organisation changed. Generate a fresh proposal.')
+        return {**details(p),'pending_id':token,'preview_only':True}
 
 class PreviewDecision(BaseModel):
     confirm:bool
@@ -597,28 +612,47 @@ def save_agent(q:AgentSettings):
     if any(gov.SECRET.search(x) for x in (q.prompt,q.custom_guardrails,q.business_context)):raise HTTPException(422,'Remove API credentials from agent configuration. Use AI Connectors.')
     with connect() as c:c.execute('INSERT OR REPLACE INTO agent_settings VALUES(1,?)',(json.dumps({**q.model_dump(),'guardrail_version':4}),))
     return get_agent()
+class AIPermission(BaseModel):
+    allow_uploaded:bool
+@app.put('/api/agent/permission')
+def save_ai_permission(q:AIPermission):
+    cfg=agent_config()
+    with connect() as c:c.execute('INSERT OR REPLACE INTO agent_settings VALUES(1,?)',(json.dumps({**cfg,'allow_uploaded':q.allow_uploaded,'guardrail_version':4}),))
+    return {'allow_uploaded':q.allow_uploaded}
 def cloud_allowed(source):return source=='Fictional sample organisation' or agent_config()['allow_uploaded']
 def agent_proposal(question,roles,source,low=3,high=10):
     mapping={r['role_id']:r['role_id'] for r in roles} if source=='Fictional sample organisation' else role_aliases(roles)
     mask=Mask(roles,mapping)
     cfg=mask.mask(agent_config())
     gov.screen_evidence(cfg.get('business_context',''))
-    rows=[{**mask.mask({k:r.get(k,'') for k in ('job_title','department','sub_department','status','business_priority')}),'role_id':mapping[r['role_id']],'reports_to':mapping.get(r['reports_to'],'')} for r in roles]
+    rows=[{**mask.mask({k:r.get(k,'') for k in ('job_title','department','sub_department','status','business_priority')}),'role_id':mapping[r['role_id']],'reports_to':mapping.get(r['reports_to'],''),'secondary_reports_to':mapping.get(r.get('secondary_reports_to'),'')} for r in roles]
     # For synthetic sample references only, no employee IDs are required by the model.
-    with agent.policy(cfg):p=request_proposal(mask.text(question,link=True),rows,low,high)
+    with agent.policy(cfg):
+        request=mask.text(question,link=True)
+        for attempt in range(2):
+            try:
+                p=request_proposal(request,rows,low,high)
+                apply_patch(rows,p,low,high)
+                break
+            except ValueError as e:
+                if isinstance(e,gov.Blocked) or attempt or 'HTTP ' in str(e) or 'could not be reached' in str(e) or 'No API' in str(e):raise
+                request += '\nPrevious proposal rejected: '+mask.text(str(e))[:1000]+'. Return a corrected, complete JSON patch using only supplied role references.' 
     raw=p.model_dump();reverse={v:k for k,v in mapping.items()};new={x['role_id'] for x in raw['additions']}
     for x in raw['additions']:
         if x['role_id'] in reverse or re.fullmatch(r'WW\d{5}',x['role_id']):raise ValueError('New role ID conflicts with an existing reference.')
+    if any(rid not in reverse for rid in raw['removals']):raise ValueError('AI proposed an unknown removal reference.')
     for x in raw['changes']:
         if x['role_id'] not in reverse:raise ValueError('AI proposed an unknown role reference.')
     for x in raw['changes']+raw['additions']:
-        if x.get('reports_to') and x['reports_to'] not in reverse and x['reports_to'] not in new:raise ValueError('AI proposed an unknown reporting reference.')
+        for field in ('reports_to','secondary_reports_to'):
+            if x.get(field) and x[field] not in reverse and x[field] not in new:raise ValueError('AI proposed an unknown reporting reference.')
     for x in raw['change_reasons']:
         if x['role_id'] not in reverse and x['role_id'] not in new:raise ValueError('AI returned an unknown change reference.')
     # Resolve only known role references, not private values in structural fields.
     return Proposal.model_validate(mask.restore(raw))
 class Advisory(AIQuestion):
     preview_only:bool=False
+    ai_first:bool=False
     context:Literal['general','od','retention','workforce']='general'
     department:str=''
     sub_department:str=''
@@ -633,11 +667,11 @@ class Advisory(AIQuestion):
     scenario_revision:int=0
 @app.post('/api/ai/advice')
 def advice(q:Advisory):
-    try:gov.screen(q.question,getattr(q,'history',[])+([q.principles] if hasattr(q,'principles') else []))
+    try:gov.screen(q.question,getattr(q,'history',[])+getattr(q,'history_answers',[])+getattr(q,'conversation_history',[])+([q.principles] if hasattr(q,'principles') else []))
     except gov.Blocked as e:
         if "API keys" in str(e):raise HTTPException(422,str(e)) from None
         return {**agent.scope_response(),"answer":str(e)}
-    if (g:=agent.small_talk(q.question)) is not None:return g
+    if not getattr(q,'ai_first',False) and (g:=agent.small_talk(q.question)) is not None:return g
     if q.low>q.high:raise HTTPException(422,'Invalid thresholds.')
     evidence={}
     try: local_roles,local_ret,_=get_data()
@@ -645,7 +679,7 @@ def advice(q:Advisory):
     if q.context=='od' and q.scenario_id:
         with connect() as c:active=editable_draft(c,q.scenario_id,q.scenario_revision)
         local_roles=active['proposed_roles']
-    if local_roles is not None:
+    if local_roles is not None and not q.ai_first:
         if q.context=='retention':
             historical=retention_local(q)
             if historical is not None:
@@ -654,9 +688,9 @@ def advice(q:Advisory):
         if local is not None:
             if q.scenario_id:local['answer']='Active proposed draft: '+local['answer']
             return local
-    if not agent.in_scope(q.question,local_roles or (),q.context) and not agent.contextual_followup(q.question,q.history,q.context):return agent.scope_response()
+    if not q.ai_first and not agent.in_scope(q.question,local_roles or (),q.context) and not agent.contextual_followup(q.question,q.history,q.context):return agent.scope_response()
     if not q.consent:raise HTTPException(403,'Explicit consent is required for external AI.')
-    if q.context!='general':
+    if q.context!='general' and local_roles is not None:
         roles,ret,source=get_data()
         if not cloud_allowed(source):raise HTTPException(403,'Uploaded-data AI is off. Review the Agent settings first.')
         if q.context=='od' and q.scenario_id:
@@ -702,6 +736,10 @@ def advice(q:Advisory):
         extra=summaries(roles,q.question,rd if q.context=='retention' else q.department,rs if q.context=='retention' else q.sub_department)
         if extra:evidence['custom_field_aggregates']=extra
     try:
+        if q.ai_first:
+            evidence['agent_purpose']={'od':'Organisation design and integrated workforce decision support; route retention and general HR questions appropriately.','retention':'Evidence-based retention diagnosis and intervention planning.','general':'Strategic HR conversation and capability guidance.'}.get(q.context,'Workforce decision support')
+            evidence['design_constraints']=q.principles
+            evidence['user_request_mode']=q.intent
         if q.conversation_history:
             evidence['recent_conversation_in_order_untrusted']=[cv.clean(x)[:1600] for x in q.conversation_history[-12:]]
         if q.history:
@@ -717,7 +755,7 @@ def advice(q:Advisory):
             result={**mask.restore(response,private=q.context!='retention'),'provider':configuration()['provider'],'context':q.context}
         result['retrieval_sources']=[{'title':x['title'],'id':x['id']} for x in reference_notes(q.question,q.context)]
         if evidence:result['evidence_used']=list(evidence)
-        if q.context=='retention':
+        if q.context=='retention' and 'ret_snap' in locals():
             result['business_context']=cfg.get('business_context','')
             result['retrieval_scope']=evidence.get('scope',[])
             result['historical_filter']=evidence.get('historical_filter',[])
@@ -748,13 +786,36 @@ def wants_redesign(q):
 
 @app.post('/api/agent/ask')
 def routed_ask(q:Advisory):
-    try:gov.screen(q.question,getattr(q,'history',[])+([q.principles] if hasattr(q,'principles') else []))
+    try:gov.screen(q.question,getattr(q,'history',[])+getattr(q,'history_answers',[])+getattr(q,'conversation_history',[])+([q.principles] if hasattr(q,'principles') else []))
     except gov.Blocked as e:
         if "API keys" in str(e):raise HTTPException(422,str(e)) from None
         return {**agent.scope_response(),"answer":str(e)}
     if cv.SECRET.search(q.question) or any(cv.SECRET.search(x) for x in q.history):raise HTTPException(422,'Do not include API keys in agent messages. Use AI Connectors.')
-    if (g:=agent.small_talk(q.question)) is not None:return g
+    if not getattr(q,'ai_first',False) and (g:=agent.small_talk(q.question)) is not None:return g
     if q.low>q.high:raise HTTPException(422,'Invalid thresholds.')
+    if q.ai_first:
+        if not q.consent:raise HTTPException(403,'Authorise masked AI processing in AI Connectors first.')
+        if not configuration()['enabled']:raise HTTPException(422,'No active AI connector. Activate a provider in AI Connectors.')
+        try: roles,ret,source=get_data()
+        except HTTPException as e:
+            if e.status_code!=404:raise
+            roles=None;source=''
+        if roles is not None and not cloud_allowed(source):
+            raise HTTPException(403,'Enable authorised masked uploaded-data processing in AI Connectors. No HR data was sent.')
+        # The general assistant has access to OD and retention evidence and decides the next action.
+        context=q.context if q.context in ('od','retention') else ('od' if roles is not None else 'general')
+        q=q.model_copy(update={'context':context,'preview_only':True})
+        a=advice(q)
+        change=agent.concrete_chart_change(a.get('chart_change'))
+        if roles is not None and change and q.intent!='advice':
+            history='Recent conversation (reference, not approval): '+ '\n'.join(q.conversation_history)
+            instruction=change['instruction']+'\nOriginal request: '+q.question
+            if q.scenario_id:
+                result=revise_draft(q.scenario_id,RevisionRequest(question=instruction[:2000],revision=q.scenario_revision,consent=True,preview_only=True,principles=q.principles,advice_context=history[:8000]))
+            else:
+                result=new_scenario(ScenarioRequest(question=instruction[:2000],mode='ai',consent=True,low=q.low,high=q.high,threshold=q.threshold,principles=q.principles,preview_only=True,advice_context=history[:8000]))
+            return {**result,'route':'scenario_preview','api_used':True,'context':'od'}
+        return {**a,'route':'ai','api_used':True,'context':context,'offer_chart':False}
     from intent_routing import specialist, health_request, health
     if q.context in ('general','workforce') and q.intent=='auto':
         q=q.model_copy(update={'context':specialist(q.question,q.context),'preview_only':True})
@@ -808,7 +869,7 @@ def routed_ask(q:Advisory):
     return a if a.get('route') in ('local','out_of_scope','conversation') else {**a,'route':'ai','api_used':True}
 
 def implementation_action(field):
-    return {'new vacant position':'Validate business case and budget; approve position, job description and recruitment plan.','job_title':'Review job description, job evaluation and grade; confirm approved title.','department':'Confirm receiving unit, accountability, cost centre and HRIS assignment.','sub_department':'Confirm team mandate and update HRIS organisational assignment.','reports_to':'Agree reporting responsibilities with both managers; update HRIS and access/approval workflows.','business_priority':'Confirm strategic mandate and communicate revised objectives.'}.get(field,'Review and approve the change before implementation.')
+    return {'secondary_reports_to':'Confirm functional accountability and decision rights separately from the primary manager.','removed vacant position':'Confirm vacancy abolition and review any remaining dependencies; no employee separation.','new vacant position':'Validate business case and budget; approve position, job description and recruitment plan.','job_title':'Review job description, job evaluation and grade; confirm approved title.','department':'Confirm receiving unit, accountability, cost centre and HRIS assignment.','sub_department':'Confirm team mandate and update HRIS organisational assignment.','reports_to':'Agree reporting responsibilities with both managers; update HRIS and access/approval workflows.','business_priority':'Confirm strategic mandate and communicate revised objectives.'}.get(field,'Review and approve the change before implementation.')
 
 def edited_source(source):
     return "Edited workspace (formerly fictional sample)" if source=="Fictional sample organisation" else source
@@ -909,13 +970,13 @@ def discard_draft(sid:str):
 
 class DraftOperation(BaseModel):
     revision:int=Field(ge=1)
-    operation:Literal['move','accept','reject','undo','redo']
+    operation:Literal['move','accept','reject','undo','redo','remove']
     role_id:str=''
     manager_id:str=''
 
 class RevisionRequest(BaseModel):
     preview_only:bool=False
-    question:str=Field(min_length=1,max_length=500)
+    question:str=Field(min_length=1,max_length=2000)
     revision:int=Field(ge=1)
     consent:bool=False
     principles:str=Field(default='',max_length=4000)
@@ -1227,7 +1288,7 @@ def attachment(content,extension,stem):
 def export_od(sid:str,format:Literal['pdf','docx','xlsx']):
     with connect() as c:p=read_scenario(c,sid)
     s=details(p)
-    if format!='xlsx' and not any(r['field'] in ('new vacant position','job_title','department','sub_department','reports_to') for r in s['changes']):raise HTTPException(409,'Apply a structural proposal before generating an OD report.')
+    if format!='xlsx' and not any(r['field'] in ('new vacant position','removed vacant position','job_title','department','sub_department','reports_to','secondary_reports_to') for r in s['changes']):raise HTTPException(409,'Apply a structural proposal before generating an OD report.')
     if format=='xlsx':
         from verification import workbook
         content=workbook([('Current roles',s['current']),('Proposed roles',s['proposed'])],source=f"Scenario {sid[:8]} | {p['status']} | revision {s['revision']}",low=p['low'],high=p['high'])
@@ -1346,6 +1407,7 @@ def executive_draft(q:ExecutiveDraftRequest):
         if q.scenario_id:
             with connect() as c:p=read_scenario(c,q.scenario_id)
             if p.get('revision',1)!=q.scenario_revision:raise HTTPException(409,'Scenario changed. Refresh before generating the report.')
+            if not details(p)['changes']:raise HTTPException(409,'Confirm a structural change before generating a redesign report.')
             historical=p.get('baseline_hash')!=fingerprint(roles) or p.get('baseline_roles')!=roles
             source=p.get('source',source);report_source=details(p);blocks=er.od_content(report_source)
         else:
@@ -1368,10 +1430,18 @@ def executive_draft(q:ExecutiveDraftRequest):
     from focused_reports import ai_evidence
     evidence,labels=ai_evidence(q.module,report_source)
     d={**split_blocks(blocks),'id':uuid4().hex,'title':title,'module':q.module,'source':source,'workspace':identity,'historical':historical,'draft_evidence':evidence,'draft_labels':labels}
+    if q.module=='od' and q.scenario_id:
+        d.update(scenario_id=p['id'],scenario_revision=p.get('revision',1),scenario_fingerprint=fingerprint(p['proposed_roles']))
     with connect() as c:
         c.execute('CREATE TABLE IF NOT EXISTS executive_drafts (id TEXT PRIMARY KEY,payload TEXT NOT NULL)')
         c.execute('INSERT INTO executive_drafts VALUES(?,?)',(d['id'],json.dumps(d)))
     return {**{k:d[k] for k in ('id','title','text','meta')},'figures':[{'title':x[1],'png':x[2],'caption':x[3]} for x in d['appendix'] if x[0]=='image']}
+
+def require_current_report(d):
+    if not d.get('scenario_id'):return
+    with connect() as c:p=read_scenario(c,d['scenario_id'])
+    if p.get('revision',1)!=d['scenario_revision'] or fingerprint(p['proposed_roles'])!=d['scenario_fingerprint']:
+        raise HTTPException(409,'Redesign changed. Generate a new report from the latest confirmed revision.')
 
 class ExecutiveGenerate(BaseModel):
     consent:bool=False
@@ -1380,6 +1450,7 @@ class ExecutiveGenerate(BaseModel):
 def generate_executive_narrative(rid:str,q:ExecutiveGenerate):
     from focused_reports import restore_labels
     d=read_executive_draft(rid)
+    require_current_report(d)
     if not q.consent:raise HTTPException(403,'Explicit consent is required for external drafting.')
     roles,ret,source=get_data()
     if d['historical'] or d['workspace']!=dc.snapshot(roles,ret,source) or d['source']!=source:raise HTTPException(409,'Workspace changed. Generate a new report.')
@@ -1402,6 +1473,7 @@ def generate_executive_narrative(rid:str,q:ExecutiveGenerate):
 @app.post('/api/executive-drafts/{rid}/revise')
 def revise_executive_draft(rid:str,q:ExecutiveRevision):
     d=read_executive_draft(rid)
+    require_current_report(d)
     if not q.consent:raise HTTPException(403,'Explicit consent is required for AI editing.')
     roles,ret,source=get_data()
     if d['historical'] or d['workspace']!=dc.snapshot(roles,ret,source) or d['source']!=source:raise HTTPException(409,'Workspace changed. Generate a new report for AI editing.')
@@ -1425,5 +1497,6 @@ def download_executive_draft(rid:str,format:Literal['pdf','docx'],q:ExecutiveEdi
     import executive_reports as er
     from report_editor import export_blocks
     d=read_executive_draft(rid)
+    require_current_report(d)
     if not q.text.strip() or not q.title.strip():raise HTTPException(422,'Report title and content are required.')
     return attachment((er.pdf if format=='pdf' else er.word)(q.title,export_blocks(d,q.text)),format,'WorkWeave_'+d['module'].upper()+'_Executive_Report')

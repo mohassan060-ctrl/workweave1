@@ -118,7 +118,7 @@ def chart_pair(original,proposed):
 def od_content(p):
     """Concise proposal for management review; charts and metrics use saved snapshots."""
     before,after=p['current'],p['proposed'];proposal=p['proposal'];impact=p['advanced_impact'];status=p['status']
-    structural={'new vacant position','job_title','department','sub_department','reports_to'}
+    structural={'new vacant position','removed vacant position','job_title','department','sub_department','reports_to','secondary_reports_to'}
     from focused_reports import differences
     changed=sorted(differences(before,after)[2])
     bi={r['role_id']:r for r in before['roles']};ai={r['role_id']:r for r in after['roles']}
@@ -140,12 +140,17 @@ def od_content(p):
         def describe(r,index):
             if not r:return 'Not present'
             manager=index.get(r.get('reports_to'),{})
-            return f"{r['job_title']} in {r['department']} | Reports to {manager.get('job_title','Top role')}"
+            secondary=index.get(r.get('secondary_reports_to'),{}).get('job_title','')
+            return f"{r['job_title']} in {r['department']} | Reports to {manager.get('job_title','Top role')}"+(f' | Functional reporting to {secondary}' if secondary else '')
         role_summaries.append(f"Current: {describe(old,bi)}. Proposed: {describe(new,ai)}.")
     if not role_summaries:role_summaries=['No structural differences recorded.']
     metrics=before['metrics'],after['metrics'];b,a=metrics
     labels=[('Total positions','positions'),('Occupied headcount','headcount'),('Departments','departments'),('Hierarchy levels','levels'),('Average span','average_span'),('Span review flags','span_flags')]
     yield ('table','Structural impact - whole organisation',[(label,fmt(b[k]),fmt(a[k]),('+' if a[k]>b[k] else '')+fmt(round(a[k]-b[k],2))) for label,k in labels])
+    from scenario_evidence import verified_impact
+    vi=p.get('verified_impact') or verified_impact(p)
+    yield ('table','Verified change register',[(k.replace('_',' ').capitalize(),str(vi[k])) for k in ('added_positions','removed_positions','affected_positions','primary_reporting_changes','functional_reporting_changes','reassigned_positions')],['Change','Count'])
+    yield ('text','Financial impact',[vi['payroll']['reason']])
     moves=impact['reporting_changes'];vac=(a['positions']-a['headcount'])-(b['positions']-b['headcount']);notes=[]
     notes.append(f"{len(changed)} directly affected roles; reporting lines changed: {moves}. Confirm revised responsibilities with affected teams.")
     if vac>0:notes.append(f"{vac} additional vacant position(s); appointment or recruitment approval is required. Costs are not estimated.")
