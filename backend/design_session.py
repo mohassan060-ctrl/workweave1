@@ -31,7 +31,7 @@ def composed(baseline,target,metadata,prior=None):
     return Proposal.model_validate({**metadata,'constraints':constraints,'changes':changes,'additions':additions,'removals':removals,'change_reasons':[v for k,v in reasons.items() if k in ids]})
 
 def snapshot(p):
-    return {k:deepcopy(p.get(k)) for k in ('proposal','proposed_roles','reviewed_roles','revision_note','design_principles')}
+    return {k:deepcopy(p.get(k)) for k in ('proposal','proposed_roles','reviewed_roles','revision_note','design_principles','constraint_policy_version')}
 
 def commit(p,proposal,note,reviewed=None):
     proposed=apply_patch(p['baseline_roles'],proposal,p['low'],p['high'])

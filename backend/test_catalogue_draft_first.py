@@ -47,7 +47,11 @@ class CatalogueTests(unittest.TestCase):
   @contextmanager
   def proposal_wire(req,timeout=75):
    body=json.loads(req.data);e=json.loads(body['messages'][0]['content']);calls.append('draft');self.assertIn('roles',e);self.assertIn('DRAFT-FIRST',body['system']);self.assertIn(q,e['request']);self.assertEqual(len(e['roles']),140)
-   yield io.BytesIO(json.dumps({'content':[{'type':'text','text':p.model_dump_json()}]}).encode())
+   payload=p.model_dump()
+   # Stress every draft path with false provider-wide limits. The Sales response
+   # deliberately reproduces the reported exact count=140 while adding nine roles.
+   payload['constraints']={'exact_positions':140 if i==167 else 1,'max_positions':1,'max_span':1,'max_levels':1,'preserve_position_count':True}
+   yield io.BytesIO(json.dumps({'content':[{'type':'text','text':json.dumps(payload)}]}).encode())
   @contextmanager
   def advice_wire(req,timeout=60):
    calls.append('advice');body=json.loads(req.data);e=json.loads(body['messages'][0]['content']);self.assertIn('local_evidence',e)
@@ -62,16 +66,16 @@ class CatalogueTests(unittest.TestCase):
    if expected=='draft':
     self.assertEqual(calls,['draft']);self.assertEqual(d['route'],'scenario_preview')
     if coverage=='operation fixture':
-     self.assertTrue(d.get('pending_id'));preview=self.c.get('/api/od/pending/'+d['pending_id']);self.assertEqual(preview.status_code,200)
+     self.assertTrue(d.get('pending_id'));self.assertNotEqual(d['proposal']['constraints'].get('exact_positions'),1);self.assertNotEqual(d['proposal']['constraints'].get('max_positions'),1);preview=self.c.get('/api/od/pending/'+d['pending_id']);self.assertEqual(preview.status_code,200)
      wanted=apply_patch(self.roles,p);actual=preview.json()['proposed_roles'];self.assertEqual(actual,wanted);self.assertEqual(len([x for x in actual if x['status']=='occupied']),140)
      if i==167:
-      idx={x['role_id']:x for x in actual};self.assertEqual({r['role_id'] for r in actual if r['reports_to']=='R045'},{'SALES_HEAD_0','SALES_HEAD_1','SALES_HEAD_2'});self.assertEqual(len(actual),149)
+      idx={x['role_id']:x for x in actual};self.assertEqual({r['role_id'] for r in actual if r['reports_to']=='R045'},{'SALES_HEAD_0','SALES_HEAD_1','SALES_HEAD_2'});self.assertEqual(len(actual),149);self.assertIsNone(d['proposal']['constraints']['exact_positions']);self.assertIsNone(d['proposal']['constraints']['max_positions']);self.assertFalse(d['proposal']['constraints']['preserve_position_count'])
       for n in range(3):self.assertEqual({r['role_id'] for r in actual if r['reports_to']==f'SALES_HEAD_{n}'},{f'SALES_UNIT_{n}_1',f'SALES_UNIT_{n}_2'})
      self.assertEqual(self.c.post('/api/od/pending/'+d['pending_id'],json={'confirm':False}).status_code,200)
     else:self.assertTrue(d['no_change']);self.assertFalse(d.get('pending_id'))
    else:
     self.assertNotIn('draft',calls);self.assertFalse(d.get('pending_id'));self.assertNotEqual(d['route'],'scenario_preview')
-   self.assertEqual(self.c.get('/api/workspace').json()['workspace_hash'],self.base);self.assertEqual(self.c.get('/api/scenarios').json(),[]);row['result']='PASS'
+   self.assertEqual(self.c.get('/api/workspace').json()['workspace_hash'],self.base);self.assertEqual(self.c.get('/api/scenarios').json(),[]);row['result']='PASS';row['notes']+=' | Draft provider responses include deliberately incorrect global limits; backend must ignore them.' if expected=='draft' else ''
   except Exception as e:
    row['notes']+=' | '+str(e)[:350];raise
   finally:self.results.append(row)

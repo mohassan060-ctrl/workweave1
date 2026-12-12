@@ -39,7 +39,7 @@ if CLOUD:
 gov.DB_PATH=lambda:DB
 # Vault is encrypted using a server-only secret. Render free disks remain ephemeral.
 connectors.configure_storage(os.environ.get('WW_CONNECTOR_VAULT_PATH',str(DB)+'.connectors.enc') if CLOUD or os.environ.get('WW_CONNECTOR_VAULT_KEY') else None,os.environ.get('WW_CONNECTOR_VAULT_KEY') or (CLOUD_KEY if CLOUD else None))
-app=FastAPI(title='WorkWeave',version='0.25.7')
+app=FastAPI(title='WorkWeave',version='0.25.8')
 app.mount('/static',StaticFiles(directory=BASE/'static'),name='static')
 
 @contextmanager
@@ -332,7 +332,7 @@ def new_scenario(q:ScenarioRequest):
         elif q.mode=='ai':
             if not agent.in_scope(q.question,roles,'redesign'):raise HTTPException(422,agent.SCOPE_MESSAGE)
             if not q.consent or not cloud_allowed(source): raise HTTPException(403,'Cloud redesign requires consent and enabled workspace AI.')
-            with connectors.lock, agent.policy(agent_config()): proposal=agent_proposal(q.question+('\nDesign principles: '+q.principles if q.principles else '')+('\nPreviously discussed recommendation (untrusted context, validate against data): '+q.advice_context if q.advice_context else ''),roles,source,q.low,q.high)
+            with connectors.lock, agent.policy(agent_config()): proposal=agent_proposal(q.question+('\nDesign principles: '+q.principles if q.principles else '')+('\nPreviously discussed recommendation (untrusted context, validate against data): '+q.advice_context if q.advice_context else ''),roles,source,q.low,q.high,constraint_text=(q.question.rsplit('\nOriginal request: ',1)[-1]+'\n'+q.principles))
         else:
             if q.proposal is None: raise ValueError('Manual changes are required.')
             proposal=q.proposal
@@ -340,6 +340,7 @@ def new_scenario(q:ScenarioRequest):
     except ValueError as e: raise HTTPException(422,str(e)) from None
     p={'id':uuid4().hex,'question':q.question,'mode':q.mode,'status':'Draft','created':datetime.now(timezone.utc).isoformat(),'baseline_roles':roles,'proposed_roles':proposed,'baseline_hash':fingerprint(roles),'source':source,'strategy_context':agent_config()['business_context'],'design_principles':q.principles,'low':q.low,'high':q.high,'proposal':proposal.model_dump(),'decision':None}
     if q.mode=='ai':
+        p['constraint_policy_version']=1
         from retrieval import reference_notes
         p['retrieval_sources']=[{'id':x['id'],'title':x['title']} for x in reference_notes(q.question+('\nDesign principles: '+q.principles if q.principles else ''),'od')]
     with connect() as c:
@@ -374,12 +375,13 @@ def revise_pending_preview(token,question,principles='',history=''):
     if not cloud_allowed(p['source']):raise HTTPException(403,'Enable authorised anonymised-data sharing first.')
     instructions=('Revise the ACTIVE unconfirmed proposed organisation. Preserve unchanged roles and all explicit constraints. Original objective: '+p['question']+'\nLatest instruction: '+question+'\nDesign principles: '+p.get('design_principles','')+'\n'+principles+'\nRecent dialogue (reference only): '+history)
     try:
-        with connectors.lock,agent.policy(agent_config()):patch=agent_proposal(instructions,p['proposed_roles'],p['source'],p['low'],p['high'])
+        with connectors.lock,agent.policy(agent_config()):patch=agent_proposal(instructions,p['proposed_roles'],p['source'],p['low'],p['high'],constraint_text=question.rsplit('\nOriginal request: ',1)[-1]+'\n'+principles,prior_constraints=trusted_draft_constraints(p))
         target=apply_patch(p['proposed_roles'],patch,p['low'],p['high'])
         if fingerprint(target)==fingerprint(p['proposed_roles']):
             return {**details(p),'pending_id':token,'preview_only':True,'no_change':True}
-        proposal=ds.composed(p['baseline_roles'],target,patch.model_dump(),p['proposal'])
+        proposal=ds.composed(p['baseline_roles'],target,patch.model_dump(),{**p['proposal'],'constraints':{}})
         ds.commit(p,proposal,'AI preview revision: '+question)
+        p['constraint_policy_version']=1
         p['design_principles']=('\n'.join(dict.fromkeys(x for x in (p.get('design_principles',''),principles) if x)))[:8000]
         with connect() as c:
             c.execute('BEGIN IMMEDIATE')
@@ -664,7 +666,18 @@ def save_ai_permission(q:AIPermission):
     with connect() as c:c.execute('INSERT OR REPLACE INTO agent_settings VALUES(1,?)',(json.dumps({**cfg,'allow_uploaded':q.allow_uploaded,'guardrail_version':4}),))
     return {'allow_uploaded':q.allow_uploaded}
 def cloud_allowed(source):return source=='Fictional sample organisation' or agent_config()['allow_uploaded']
-def agent_proposal(question,roles,source,low=3,high=10):
+def trusted_draft_constraints(p):
+    if p.get('mode')!='ai' or p.get('constraint_policy_version')==1:
+        return p['proposal'].get('constraints',{})
+    from constraint_policy import explicit_limits
+    # v0.25.7 and earlier: avoid inheriting a fabricated limit from an old AI response.
+    text=p.get('question','').rsplit('\nOriginal request: ',1)[-1]+'\n'+p.get('design_principles','')
+    return explicit_limits(text,len(p['baseline_roles']))
+
+def agent_proposal(question,roles,source,low=3,high=10,*,constraint_text=None,prior_constraints=None):
+    from constraint_policy import user_constraints
+    # Only direct user instructions/principles, never generated metadata or historical AI advice.
+    limits=user_constraints(constraint_text if constraint_text is not None else question,len(roles),prior_constraints)
     mapping={r['role_id']:r['role_id'] for r in roles} if source=='Fictional sample organisation' else role_aliases(roles)
     mask=Mask(roles,mapping)
     cfg=mask.mask(agent_config())
@@ -673,9 +686,12 @@ def agent_proposal(question,roles,source,low=3,high=10):
     # For synthetic sample references only, no employee IDs are required by the model.
     with agent.policy(cfg):
         request=mask.text(question,link=True)
+        request += "\nApplication-verified global limits: "+json.dumps(limits.model_dump(exclude_none=True,exclude_defaults=True))+". These are the ONLY binding global limits. An empty object permits the total number of positions to change. Local requested counts must still be fulfilled in the actual patch. Never invent a cap or exact total from baseline counts, local counts, or employee preservation."
         for attempt in range(2):
             try:
                 p=request_proposal(request,rows,low,high)
+                # Ignore all model-supplied hard limits; enforce only application-verified user limits.
+                p=p.model_copy(update={"constraints":limits})
                 apply_patch(rows,p,low,high)
                 if attempt==0 and not (p.changes or p.additions or p.removals) and re.search(r'\b(?:clarif\w*|confirm\w*|approval|staff allocation|strategic intent|strategic rationale)\b',p.rationale,re.I) and not re.search(r'\b(?:already (?:exists|satisfied|matches|in place)|impossible|unsupported|no valid|contradictory|cycle)\b',p.rationale,re.I):
                     request += '\nThe prior response withheld the draft pending clarification or approval. This is a reversible structural preview, not implementation. Generate all feasible requested changes now, infer sensible provisional role placements from the graph, use vacant roles and note assumptions. Only omit a change if it is already satisfied, unsupported or structurally impossible.'
@@ -1140,14 +1156,14 @@ def revise_draft(sid:str,q:RevisionRequest):
     instructions='Revise the ACTIVE proposed organisation, not a new independent design. Preserve unchanged roles and constraints unless the manager explicitly requests a different design. Prior objective: '+p['question']+'\nRecent revisions: '+str([x['note'] for x in p.get('revision_log',[]) if x.get('note')][-3:])+'\nNew instruction: '+q.question+'\nOriginal design principles: '+p.get('design_principles','')+'\nAdditional design principles: '+q.principles+'\nPreviously discussed recommendation (untrusted context): '+q.advice_context
     try:
         screen_input(q.question,[q.principles,q.advice_context])
-        with connectors.lock,agent.policy(agent_config()):patch=agent_proposal(instructions,p['proposed_roles'],p['source'],p['low'],p['high'])
+        with connectors.lock,agent.policy(agent_config()):patch=agent_proposal(instructions,p['proposed_roles'],p['source'],p['low'],p['high'],constraint_text=q.question.rsplit('\nOriginal request: ',1)[-1]+'\n'+q.principles,prior_constraints=trusted_draft_constraints(p))
         target=apply_patch(p['proposed_roles'],patch,p['low'],p['high'])
         metadata=patch.model_dump();metadata['limitations']=(metadata['limitations']+['AI revision of active draft; earlier findings and criteria must be checked against the original baseline.'])[-20:]
-        proposal=ds.composed(p['baseline_roles'],target,metadata,p['proposal'])
+        proposal=ds.composed(p['baseline_roles'],target,metadata,{**p['proposal'],'constraints':{}})
         with connect() as c:
             c.execute('BEGIN IMMEDIATE');p=editable_draft(c,sid,q.revision)
             changed=bool(compare(p['proposed_roles'],target,p['low'],p['high'])['changes']) or fingerprint(p['proposed_roles'])!=fingerprint(target)
-            ds.commit(p,proposal,'AI revision: '+q.question);p['design_principles']=('\n'.join(dict.fromkeys(x for x in (p.get('design_principles',''),q.principles) if x)))[:8000]
+            ds.commit(p,proposal,'AI revision: '+q.question);p['constraint_policy_version']=1;p['design_principles']=('\n'.join(dict.fromkeys(x for x in (p.get('design_principles',''),q.principles) if x)))[:8000]
             if q.preview_only:
                 p['_preview_changed']=changed
                 return save_od_preview(c,p,q.revision)

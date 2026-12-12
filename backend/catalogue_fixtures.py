@@ -29,4 +29,5 @@ def build_fixtures(roles):
     f(54,[ch('R029',secondary_reports_to='R001')],note='Functional CEO link; existing Communications Manager title used.')
     f(86,adds=[new('EXP_'+str(j),'Expansion Officer','Expansion') for j in range(100)],note='100-slot capacity only; phased plan not implemented.')
     f(101,[ch('R029',secondary_reports_to='R001')],note='Single secondary line, not full matrix transformation.')
+    f(92,[ch('R098',reports_to='R070'),ch('R099',reports_to='R070')],note='Both nine-report managers reduced to eight; global limit verified.')
     return F
