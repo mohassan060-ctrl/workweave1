@@ -80,7 +80,8 @@ def ingest(raw,source,confirm=False):
     return {'message':'Workbook imported successfully.','source':source,'metrics':s['metrics']}
 
 @app.get('/')
-def home(): return FileResponse(BASE/'static'/'index.html')
+def home():
+    return FileResponse(BASE/'static'/('cloud-index.html' if CLOUD else 'index.html'), headers={'Cache-Control':'no-store'})
 @app.get('/api/sample.xlsx')
 def sample_file(): return FileResponse(ROOT/'sample_data'/'WorkWeave_sample.xlsx',filename='WorkWeave_sample.xlsx')
 @app.get('/api/hr-template.xlsx')
