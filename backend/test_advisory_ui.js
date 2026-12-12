@@ -1,0 +1,11 @@
+const fs=require('fs'),vm=require('vm'),assert=require('assert');
+const box={innerHTML:'',querySelectorAll:()=>[]};const ctx=vm.createContext({document:{getElementById:()=>box,querySelectorAll:()=>[]},console});
+vm.runInContext(fs.readFileSync(__dirname+'/static/app.js','utf8').replace(/\nload\(\);\s*$/,''),ctx);
+const run=(name,...args)=>{ctx.args=args;return vm.runInContext(name+'(...args)',ctx)};
+const short='A Centre of Excellence provides specialist expertise.';assert.equal(run('advisoryText',{summary:short,findings:['','—',' '],limitations:[],recommendations:[]},'od'),short);
+const answer='## Options\n- **Central:** set standards.\n- Embedded: support one team.\n\nWhich mandate do you intend?';const html=run('chatMarkdown',answer);assert(html.includes('<h4>Options</h4>'));assert(html.includes('<ul><li><strong>Central:</strong>'));assert(html.includes('Which mandate do you intend?'));assert(!html.includes('**'));
+const ordered=run('chatMarkdown','1. First\n2. Second');assert(ordered.includes('<ol><li>First</li><li>Second</li></ol>'));
+const malicious=run('chatMarkdown','<script>alert(1)</script>\n**<img src=x onerror=alert(1)>**');assert(!malicious.includes('<script>'));assert(!malicious.includes('<img'));assert(malicious.includes('&lt;script&gt;'));
+assert.equal(run('advisoryText',{summary:'Review the mandate.',recommendations:['Review the mandate.']},'od'),'Review the mandate.');assert(run('advisoryText',{summary:'Investigate Sales.',recommendations:['Review exit evidence.']},'retention').includes('Review exit evidence.'));
+assert.equal(run('chatSourceMarkup',[]),'');assert(run('chatSourceMarkup',['metric <x>'],'claude').includes('&lt;x&gt;'));assert(run('chatSourceMarkup',['metrics'],'claude').startsWith('<details'));
+console.log('Adaptive advisory rendering checks passed: concise answer, headings, lists, bold, blank/duplicate suppression, safe HTML escaping and collapsed sources.');

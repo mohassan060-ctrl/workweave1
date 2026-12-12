@@ -1,0 +1,7 @@
+WORKWEAVE v0.12.3 — BASIC OD DIAGNOSIS
+
+Adds a compact four-indicator strip immediately below the chart in Current Structure and OD Redesign (including the pre-draft preview and original/proposed comparison views). It shows total and occupied positions, hierarchy levels (deepest absolute level for a selected unit), average direct reports per manager, and span review flags split by low/high. Figures use the full selected unit or whole organisation, not just visible nodes. Manager spans are computed across the full structure using its configured span thresholds. Where no manager exists, average span is not applicable. Changed-branch-only rendering does not alter diagnosis totals. Flags are structural review indicators, not performance judgements.
+
+Detailed impact charts remain accessible only when a validated structural change exists. The left controls and stationary right chat are retained. No schema changes, new dependencies or hosting required. Keep existing database and .venv.
+
+Validation: 134 Python tests and 4 subtests passed; existing chart, retention and advisory JavaScript tests and new diagnosis unit checks passed. Chromium UI checks via an in-page local API bridge verified current and scoped diagnosis, invariant metrics when visible levels change, preview, original/proposed/compare, and impact availability. Direct browser HTTP navigation was blocked in the test environment; physical Windows gestures and live providers not retested.

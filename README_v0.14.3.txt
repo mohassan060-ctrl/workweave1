@@ -1,0 +1,9 @@
+WORKWEAVE v0.14.3 — CONVERSATIONAL OD IMPLEMENTATION
+
+After approval, the proposed chart remains exploratory. Choose Continue exploring or Implement changes in the OD assistant. Further structural revisions are proposed and approved separately. Implementation asks about cumulative affected roles, additional vacant positions in new or expanded units, role titles, reporting lines and optional transfers. The user may choose chat options or enter role IDs/titles. Only the final confirmation saves the staged setup and opens a dismissible success dialog. Live HR records are never modified by this workflow. Return to exploration to change draft details or restart the setup. Routine implementation questions and confirmations use deterministic local logic, not provider calls. AI exploration requires the existing connected and authorised provider.
+
+AI context: up to six recent user/assistant exchanges in the same conversation and module are included as bounded, masked, untrusted context when enabled. Prior objective and active draft are used for redesign revisions. The agent's mandatory prompt and scope checks support a broader range of OD requests while retaining privacy, validation and human control. Existing single-manager hierarchy and occupied-role preservation limits remain.
+
+A4 executive OD and retention reports from v0.14.2 are retained. No new dependencies or database migration. Keep the existing database and .venv; the ZIP excludes both. Local-only; no cloud hosting or Firebase billing. Provider usage may cost separately.
+
+Validation: 151 Python regression tests (19 subtests) and JavaScript tests passed; browser bridge exercised preview, approval, exploration, guided implementation, chart refresh and completion dialog. Live provider output and Windows operation not retested.
